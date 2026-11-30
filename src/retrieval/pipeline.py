@@ -130,8 +130,8 @@ def search_index(
     # Spec 4.2: dense k = 20 and BM25 k = 20, RRF, then rerank the fused top 30.
     pool = max(top_k * 4, _POOL_MIN)
     legs = {l.strip() for l in os.environ.get("RETRIEVAL_LEGS", "dense,bm25").split(",") if l.strip()}
-    
-        use_multi_query = (
+
+    use_multi_query = (
         os.environ.get("MULTI_QUERY_RETRIEVAL", "0").lower()
         in ("1", "true", "yes")
     )
@@ -141,15 +141,16 @@ def search_index(
     rankings: dict[str, list[int]] = {}
 
     for q_idx, search_query in enumerate(queries):
+        suffix = f"_{q_idx}" if use_multi_query else ""
 
         if "dense" in legs:
             try:
-                name = f"dense_{q_idx}"
+                name = f"dense{suffix}"
                 rankings[name] = _dense(idx, search_query, pool)
                 trace["legs"][name] = len(rankings[name])
 
             except Exception as e:
-                trace["legs"][f"dense_{q_idx}"] = f"error: {e}"
+                trace["legs"][f"dense{suffix}"] = f"error: {e}"
                 logger.warning(
                     "Dense retrieval failed for %s: %s",
                     index_dir,
@@ -158,14 +159,14 @@ def search_index(
 
         if "bm25" in legs:
             try:
-                name = f"bm25_{q_idx}"
+                name = f"bm25{suffix}"
                 rankings[name] = [
                     i for i, _ in idx.bm25.top(search_query, pool)
                 ]
                 trace["legs"][name] = len(rankings[name])
 
             except Exception as e:
-                trace["legs"][f"bm25_{q_idx}"] = f"error: {e}"
+                trace["legs"][f"bm25{suffix}"] = f"error: {e}"
                 logger.warning(
                     "BM25 retrieval failed for %s: %s",
                     index_dir,

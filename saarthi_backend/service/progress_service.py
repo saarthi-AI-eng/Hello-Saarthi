@@ -317,41 +317,20 @@ async def student_analytics(db: AsyncSession, user: User) -> dict:
     )).all()
 
     # Per topic and per difficulty accuracy.
+    topic_stats: dict[tuple[int, str], list[int]] = defaultdict(lambda: [0, 0])
+    topic_observations: dict[tuple[int, str], list[tuple[bool, str, datetime]]] = defaultdict(list)
+    diff_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    for attempt, quiz in mine:
+        for q, topic, ok in _graded_answers(attempt, quiz, questions):
+            topic_key = (quiz.course_id, topic)
+            difficulty = q.difficulty or "recall"
+            topic_stats[topic_key][0] += int(ok)
+            topic_stats[topic_key][1] += 1
+            if attempt.submitted_at is not None:
+                topic_observations[topic_key].append((ok, difficulty, attempt.submitted_at))
+            diff_stats[difficulty][0] += int(ok)
+            diff_stats[difficulty][1] += 1
 
-    topic_stats: dict[tuple[int, str], list[int]] = defaultdict(
-    lambda: [0, 0]
-)
-
-topic_observations: dict[
-    tuple[int, str],
-    list[tuple[bool, str, datetime]]
-] = defaultdict(list)
-
-diff_stats: dict[str, list[int]] = defaultdict(
-    lambda: [0, 0]
-)
-
-for attempt, quiz in mine:
-
-    for q, topic, ok in _graded_answers(attempt, quiz, questions):
-
-        topic_key = (quiz.course_id, topic)
-
-        topic_stats[topic_key][0] += int(ok)
-        topic_stats[topic_key][1] += 1
-
-        if attempt.submitted_at is not None:
-            topic_observations[topic_key].append(
-                (
-                    ok,
-                    q.difficulty or "recall",
-                    attempt.submitted_at,
-                )
-            )
-
-        diff_stats[q.difficulty or "recall"][0] += int(ok)
-        diff_stats[q.difficulty or "recall"][1] += 1
-        
     for submission, problem in code_rows:
         if problem.course_id in title and submission.total:
             score = topic_stats[(problem.course_id, problem.topic or "General")]
@@ -359,9 +338,7 @@ for attempt, quiz in mine:
             score[1] += submission.total
 
     now = datetime.now(timezone.utc)
-
-topics = sorted(
-    (
+    topics = [
         {
             "topic": topic,
             "courseId": str(course_id),
@@ -369,46 +346,23 @@ topics = sorted(
             "correct": correct,
             "total": total,
             "accuracy": _r(correct * 100 / total),
-
-            **_topic_mastery(
-                topic_observations[(course_id, topic)],
-                now,
-            ),
+            **_topic_mastery(topic_observations[(course_id, topic)], now),
         }
-
-        for (course_id, topic), (correct, total)
-        in topic_stats.items()
-
+        for (course_id, topic), (correct, total) in topic_stats.items()
         if total
-    ),
-
-    key=lambda item: (
-        item["masteryScore"]
-        if item["masteryScore"] is not None
-        else -1
-    ),
-)
-
-mastery = [
-    {
-        key: value
-        for key, value in topic.items()
-
-        if key in {
-            "topic",
-            "courseId",
-            "course",
-            "masteryScore",
-            "masteryLevel",
-            "confidence",
-            "trend",
-            "evidenceCount",
-            "lastPracticedAt",
-        }
+    ]
+    topics.sort(key=lambda item: item["accuracy"])
+    mastery_fields = {
+        "topic", "courseId", "course", "masteryScore", "masteryLevel",
+        "confidence", "trend", "evidenceCount", "lastPracticedAt",
     }
-
-    for topic in topics
-]
+    mastery = [
+        {key: value for key, value in topic.items() if key in mastery_fields}
+        for topic in sorted(
+            topics,
+            key=lambda item: item["masteryScore"] if item["masteryScore"] is not None else -1,
+        )
+    ]
 
     # Weak topics with notes to read and a quiz to retry.
     quiz_by_topic = {}

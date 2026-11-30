@@ -326,7 +326,7 @@ Rules:
 - Do not invent student performance or weak topics.
 - Questions must be technically accurate and unambiguous.
 - Each question must have four plausible options and exactly one correct answer.
-- Use the supplied course excerpts as the source of truth when provided.
+- When course excerpts are provided, build questions and explanations from them and add no outside facts.
 - Do not introduce facts that contradict the supplied course material.
 - Avoid repeating the same question in different wording.
 """
