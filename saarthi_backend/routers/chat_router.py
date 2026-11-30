@@ -41,7 +41,7 @@ from saarthi_backend.schema.chat_schemas import (
 from saarthi_backend.schema.common_schemas import PaginatedResponse, PaginationParams
 from saarthi_backend.service import chat_service
 from saarthi_backend.service.access_scope import retrieval_scope, retrieval_scope_optional
-from saarthi_backend.utils.exceptions import NotFoundError, ValidationError
+from saarthi_backend.utils.exceptions import AIServiceError, NotFoundError, ValidationError
 
 router = APIRouter(prefix="/chat", tags=["chat"])
 logger = logging.getLogger(__name__)
@@ -697,12 +697,15 @@ async def list_flashcards(
 
 @router.post("/flashcards/generate", response_model=FlashcardDeckResponse)
 async def generate_flashcards(
+    request: Request,
     body: FlashcardDeckRequest,
     _scope: Annotated[set[int] | None, Depends(retrieval_scope)],
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Extract Anki-style flashcards and append them to the user's library."""
+    if getattr(request.app.state, "isolated_demo", False):
+        raise AIServiceError("FLASHCARDS_UNAVAILABLE", "Flashcard generation is unavailable in the isolated demo.", 503)
     return await chat_service.generate_flashcards(body, db=db, user_id=user.id, student_names=_names(user))
 
 

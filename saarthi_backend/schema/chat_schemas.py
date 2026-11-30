@@ -203,9 +203,9 @@ class Flashcard(BaseModel):
 
 
 class FlashcardDeckRequest(BaseModel):
-    sourceText: str = Field(..., min_length=10, description="Note or transcript text to extract cards from.")
-    topic: str
-    courseTitle: Optional[str] = None
+    sourceText: str = Field(..., min_length=10, max_length=6000, description="Note or transcript text to extract cards from.")
+    topic: str = Field(..., min_length=1, max_length=255)
+    courseTitle: Optional[str] = Field(default=None, max_length=255)
     maxCards: int = Field(default=15, ge=3, le=40)
 
 

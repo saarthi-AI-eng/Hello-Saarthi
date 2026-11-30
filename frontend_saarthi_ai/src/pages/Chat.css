@@ -504,3 +504,14 @@
 .chat-history-pagination {
     flex-wrap: wrap;
 }
+
+.chat-flashcards-bar {
+    display: flex;
+    flex: 0 0 auto;
+    justify-content: flex-end;
+    padding: 0.5rem 1rem;
+}
+
+.chat-make-flashcards {
+    margin-top: 0.5rem;
+}

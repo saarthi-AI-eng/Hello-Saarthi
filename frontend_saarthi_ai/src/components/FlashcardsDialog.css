@@ -1,0 +1,264 @@
+.flashcards-dialog {
+    width: min(40rem, calc(100% - 2rem));
+    max-height: calc(100dvh - 2rem);
+    margin: auto;
+    padding: 0;
+    overflow: auto;
+    background: var(--surface-1);
+    color: var(--foreground);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-xl);
+}
+
+.flashcards-dialog::backdrop {
+    background: rgb(5 15 28 / .58);
+}
+
+.flashcards-header {
+    display: flex;
+    align-items: flex-start;
+    gap: .75rem;
+    padding: 1.25rem 1.4rem;
+    border-bottom: 1px solid var(--border);
+}
+
+.flashcards-header-mark {
+    display: grid;
+    place-items: center;
+    flex: 0 0 2.5rem;
+    height: 2.5rem;
+    border-radius: var(--radius-md);
+    background: var(--surface-3);
+    color: var(--foreground);
+}
+
+.flashcards-header h2 {
+    margin: 0;
+    font-size: 1.4rem;
+    line-height: 1.2;
+}
+
+.flashcards-header p,
+.flashcards-empty p {
+    margin: .3rem 0 0;
+    color: var(--text-secondary);
+    font-size: .9rem;
+}
+
+.flashcards-close {
+    flex-shrink: 0;
+    margin-inline-start: auto;
+    padding-inline: .45rem;
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+}
+
+.flashcards-workspace {
+    display: grid;
+    gap: 1rem;
+    padding: 1.15rem 1.4rem 1.4rem;
+}
+
+.flashcards-tools,
+.flashcards-filter,
+.flashcards-form-actions,
+.flashcard-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .55rem;
+    justify-content: space-between;
+}
+
+.flashcards-scopes {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: .2rem;
+    padding: .2rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--surface-2);
+}
+
+.flashcards-scopes button {
+    display: flex;
+    align-items: center;
+    gap: .35rem;
+    min-height: 2.25rem;
+    padding: .3rem .65rem;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: .85rem;
+    cursor: pointer;
+}
+
+.flashcards-scopes button[aria-pressed='true'] {
+    background: var(--surface-1);
+    border-color: var(--border);
+    color: var(--foreground);
+    font-weight: 650;
+}
+
+.flashcards-scopes span {
+    font-variant-numeric: tabular-nums;
+    padding: .05rem .35rem;
+    border-radius: var(--radius-sm);
+    background: var(--surface-3);
+}
+
+.flashcards-filter {
+    justify-content: flex-start;
+    font-size: .85rem;
+}
+
+.flashcards-filter select {
+    width: min(17rem, 100%);
+}
+
+.flashcard-face {
+    display: grid;
+    align-content: center;
+    gap: .9rem;
+    min-height: 12rem;
+    padding: 1.3rem;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    overflow-wrap: anywhere;
+}
+
+.flashcard-meta,
+.flashcard-next {
+    color: var(--text-secondary);
+    font-size: .82rem;
+}
+
+.flashcard-position {
+    font-variant-numeric: tabular-nums;
+}
+
+.flashcard-face h3 {
+    margin: 0;
+    font-size: clamp(1.05rem, 4vw, 1.35rem);
+    line-height: 1.45;
+}
+
+.flashcard-answer {
+    padding-top: .85rem;
+    border-top: 1px solid var(--border);
+}
+
+.flashcard-answer span {
+    font-weight: 650;
+    font-size: .8rem;
+    color: var(--text-secondary);
+}
+
+.flashcard-answer p {
+    margin: .2rem 0 0;
+    white-space: pre-wrap;
+}
+
+.flashcard-next,
+.flashcards-feedback,
+.flashcards-error {
+    margin: 0;
+}
+
+.flashcard-navigation {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: .65rem;
+}
+
+.flashcard-navigation > button {
+    min-height: 2.75rem;
+    min-width: 2.75rem;
+}
+
+.flashcard-ratings {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .5rem;
+    justify-content: center;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+}
+
+.flashcard-ratings legend {
+    width: 100%;
+    margin-bottom: .35rem;
+    color: var(--text-secondary);
+    text-align: center;
+    font-size: .85rem;
+}
+
+.flashcards-empty {
+    margin: 0;
+    padding: 1.25rem;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+}
+
+.flashcards-empty > button {
+    margin-top: .65rem;
+}
+
+.flashcards-form {
+    display: grid;
+    gap: .65rem;
+}
+
+.flashcards-form label {
+    font-weight: 600;
+    font-size: .9rem;
+}
+
+.flashcards-form textarea {
+    line-height: 1.5;
+    resize: vertical;
+}
+
+.flashcards-form-actions {
+    justify-content: flex-end;
+    margin-top: .3rem;
+}
+
+.flashcards-feedback,
+.flashcards-error {
+    padding: .65rem .85rem;
+    border-inline-start: 3px solid var(--accent);
+    background: var(--surface-2);
+    color: var(--foreground);
+    font-size: .875rem;
+}
+
+.flashcards-error {
+    border-inline-start-color: var(--danger, #d54b50);
+}
+
+.flashcards-dialog :is(button, input, textarea, select, h3):focus-visible {
+    outline: 2px solid var(--focus-outline);
+    outline-offset: 2px;
+}
+
+@media (max-width: 480px) {
+    .flashcards-header,
+    .flashcards-workspace,
+    .flashcard-face {
+        padding: .95rem;
+    }
+
+    .flashcards-tools > .btn,
+    .flashcard-ratings > .btn {
+        min-height: 2.75rem;
+    }
+}

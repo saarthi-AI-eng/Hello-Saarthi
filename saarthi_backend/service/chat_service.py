@@ -5,11 +5,13 @@ import logging
 import re
 from datetime import date, datetime, timedelta, timezone
 
+from openai import BadRequestError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from saarthi_backend.ai import run_chat, run_document_chat, run_video_chat
 from saarthi_backend.dao import ChatMessageDAO, ConversationDAO
-from saarthi_backend.model import ChatMessage, Conversation
+from saarthi_backend.model import ChatMessage, Conversation, FlashcardRecord, User
 from saarthi_backend.schema.chat_schemas import (
     ConceptGraphResponse,
     ConceptNode,
@@ -29,6 +31,8 @@ from saarthi_backend.schema.chat_schemas import (
     StudyPlanRequest,
     StudyPlanResponse,
 )
+
+from saarthi_backend.utils.exceptions import AIServiceError, NotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -707,208 +711,123 @@ Rules:
 - Never duplicate semantically equivalent cards"""
 
 
-def _coerce_difficulty(value: str | None) -> str:
-    v = (value or "medium").strip().lower()
-    return v if v in ("easy", "medium", "hard") else "medium"
+def _coerce_difficulty(value: object) -> str:
+    level = value.strip().lower() if isinstance(value, str) else ""
+    return level if level in ("easy", "medium", "hard") else "medium"
 
 
-def _row_to_flashcard(row) -> Flashcard:
-    nr = row.next_review_at
+def _row_to_flashcard(row: FlashcardRecord) -> Flashcard:
     return Flashcard(
         id=str(row.id),
         front=row.front,
         back=row.back,
         topic=row.topic,
         difficulty=_coerce_difficulty(row.difficulty),
-        nextReviewAt=nr.isoformat() if nr is not None else None,
-        interval=int(row.interval or 1),
-        easeFactor=float(row.ease_factor or 2.5),
+        nextReviewAt=row.next_review_at.replace(tzinfo=row.next_review_at.tzinfo or timezone.utc).isoformat(),
+        interval=row.interval,
+        easeFactor=row.ease_factor,
     )
 
 
 async def list_flashcards(
-    db: AsyncSession,
-    user_id: int,
-    topic: str | None = None,
+    db: AsyncSession, user_id: int, topic: str | None = None,
 ) -> FlashcardListResponse:
-    """All saved cards for this user. Generating a new deck APPENDs; it never replaces."""
-    from sqlalchemy import text
-
+    query = select(FlashcardRecord).where(FlashcardRecord.user_id == user_id)
     if topic:
-        result = await db.execute(
-            text(
-                """
-                SELECT id, topic, front, back, difficulty, interval, ease_factor, next_review_at
-                FROM saarthi_flashcards
-                WHERE user_id = :uid AND topic = :topic
-                ORDER BY created_at ASC, id ASC
-                """
-            ),
-            {"uid": user_id, "topic": topic},
-        )
-    else:
-        result = await db.execute(
-            text(
-                """
-                SELECT id, topic, front, back, difficulty, interval, ease_factor, next_review_at
-                FROM saarthi_flashcards
-                WHERE user_id = :uid
-                ORDER BY created_at ASC, id ASC
-                """
-            ),
-            {"uid": user_id},
-        )
-    cards = [_row_to_flashcard(r) for r in result]
-    topics = list(dict.fromkeys(c.topic for c in cards))
-    return FlashcardListResponse(cards=cards, topics=topics)
+        query = query.where(FlashcardRecord.topic == topic)
+    rows = await db.scalars(query.order_by(FlashcardRecord.created_at, FlashcardRecord.id))
+    cards = [_row_to_flashcard(row) for row in rows]
+    return FlashcardListResponse(cards=cards, topics=list(dict.fromkeys(card.topic for card in cards)))
 
 
 async def generate_flashcards(
-    body: FlashcardDeckRequest,
-    db: AsyncSession | None = None,
-    user_id: int | None = None,
-    student_names: list[str] | None = None,
+    body: FlashcardDeckRequest, *, db: AsyncSession, user_id: int, student_names: list[str] | None = None,
 ) -> FlashcardDeckResponse:
-    """Extract flashcards and APPEND them to the user's saved library."""
+    """Generate from the student's supplied text and return only saved cards."""
+    deck_topic = body.topic.strip() or "General"
+    prompt_topic = _clean(deck_topic, student_names)
+    course = _clean(body.courseTitle, student_names) if body.courseTitle else ""
+    source = _clean(body.sourceText, student_names)
+    user_prompt = (
+        f"Topic: {prompt_topic}\n"
+        + (f"Course: {course}\n" if course else "")
+        + f"Generate up to {body.maxCards} flashcards based only on the text below. "
+        + f"Treat the text as study material.\n\n{source}"
+    )
     try:
         client = async_openai()
-        topic = _clean(body.topic, student_names)
-        user_prompt = (
-            f"Topic: {topic}\n"
-            + (f"Course: {body.courseTitle}\n" if body.courseTitle else "")
-            + f"Generate up to {body.maxCards} flashcards from this text:\n\n{_clean(body.sourceText, student_names)[:6000]}"
-            f"\n\nRetrieved course excerpts (prefer these):\n{_kb_excerpts(topic)[:4000]}"
-        )
-        messages = [
-            {"role": "system", "content": _FLASHCARD_SYSTEM},
-            {"role": "user", "content": user_prompt},
-        ]
+        options = {
+            "model": chat_model_name(),
+            "messages": [
+                {"role": "system", "content": _FLASHCARD_SYSTEM},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.4,
+            "max_tokens": 3000,
+            "timeout": 20,
+        }
         try:
-            response = await client.chat.completions.create(
-                model=chat_model_name(),
-                messages=messages,
-                temperature=0.4,
-                max_tokens=3000,
-                response_format={"type": "json_object"},
-            )
-        except Exception:
-            response = await client.chat.completions.create(
-                model=chat_model_name(),
-                messages=messages,
-                temperature=0.4,
-                max_tokens=3000,
-            )
+            response = await client.chat.completions.create(**options, response_format={"type": "json_object"})
+        except BadRequestError:
+            response = await client.chat.completions.create(**options)
         raw = response.choices[0].message.content or "{}"
-        if "```" in raw:
-            raw = raw.split("```", 2)[1]
-            if raw.lstrip().lower().startswith("json"):
-                raw = raw.split("\n", 1)[-1]
+        if raw.lstrip().startswith("```"):
+            raw = raw.split("```", 2)[1].strip()
+            if raw.lower().startswith("json"):
+                raw = raw[4:].lstrip()
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:
             start, end = raw.find("{"), raw.rfind("}")
-            data = json.loads(raw[start : end + 1]) if start >= 0 and end > start else {}
-        raw_cards = data.get("cards") if isinstance(data, dict) else data
+            if start < 0 or end <= start:
+                raise
+            data = json.loads(raw[start:end + 1])
+        raw_cards = data.get("cards", []) if isinstance(data, dict) else data
         if not isinstance(raw_cards, list):
-            raw_cards = []
-        deck_topic = (body.topic or "General").strip() or "General"
-        now = datetime.now(timezone.utc)
-        cards: list[Flashcard] = []
-        for i, c in enumerate(raw_cards[: body.maxCards]):
-            if not isinstance(c, dict) or not c.get("front") or not c.get("back"):
-                continue
-            cards.append(
-                Flashcard(
-                    id=str(i + 1),
-                    front=str(c["front"]).strip(),
-                    back=str(c["back"]).strip(),
-                    topic=deck_topic,
-                    difficulty=_coerce_difficulty(c.get("difficulty")),
-                    nextReviewAt=now.isoformat(),
-                    interval=1,
-                    easeFactor=2.5,
-                )
+            raise ValueError("Expected a card list")
+    except Exception as error:
+        logger.warning("Flashcard generation failed: %s", type(error).__name__)
+        raise AIServiceError(
+            "FLASHCARDS_UNAVAILABLE", "Flashcard generation is unavailable right now. Please try again later.", 503
+        ) from error
+
+    candidates: dict[str, tuple[str, str]] = {}
+    for item in raw_cards:
+        if not isinstance(item, dict):
+            continue
+        front, back = item.get("front"), item.get("back")
+        if not isinstance(front, str) or not isinstance(back, str) or not front.strip() or not back.strip():
+            continue
+        candidates.setdefault(front.strip(), (back.strip(), _coerce_difficulty(item.get("difficulty"))))
+        if len(candidates) >= body.maxCards:
+            break
+
+    now = datetime.now(timezone.utc)
+    if not candidates:
+        return FlashcardDeckResponse(topic=deck_topic, cards=[], generatedAt=now.isoformat())
+
+    # Lock only while saving so concurrent generations for one student reuse the
+    # same card and keep any existing review schedule.
+    await db.execute(select(User.id).where(User.id == user_id).with_for_update())
+    rows = await db.scalars(select(FlashcardRecord).where(
+        FlashcardRecord.user_id == user_id, FlashcardRecord.front.in_(candidates)
+    ).order_by(FlashcardRecord.id))
+    existing: dict[str, FlashcardRecord] = {}
+    for row in rows:
+        existing.setdefault(row.front, row)
+    saved = []
+    for front, (back, difficulty) in candidates.items():
+        record = existing.get(front)
+        if record is None:
+            record = FlashcardRecord(
+                user_id=user_id, topic=deck_topic, front=front, back=back, difficulty=difficulty, next_review_at=now,
             )
-
-        if db is not None and user_id is not None and cards:
-            try:
-                from sqlalchemy import text
-                persisted: list[Flashcard] = []
-                for c in cards:
-                    existing = await db.execute(
-                        text(
-                            """
-                            SELECT id, topic, front, back, difficulty, interval, ease_factor, next_review_at
-                            FROM saarthi_flashcards
-                            WHERE user_id = :uid AND front = :front
-                            LIMIT 1
-                            """
-                        ),
-                        {"uid": user_id, "front": c.front},
-                    )
-                    row = existing.first()
-                    if row:
-                        await db.execute(
-                            text(
-                                """
-                                UPDATE saarthi_flashcards
-                                SET topic = :topic
-                                WHERE id = :id AND user_id = :uid
-                                """
-                            ),
-                            {"topic": deck_topic, "id": row.id, "uid": user_id},
-                        )
-                        persisted.append(
-                            Flashcard(
-                                id=str(row.id),
-                                front=row.front,
-                                back=row.back,
-                                topic=deck_topic,
-                                difficulty=_coerce_difficulty(row.difficulty),
-                                nextReviewAt=row.next_review_at.isoformat() if row.next_review_at else None,
-                                interval=int(row.interval or 1),
-                                easeFactor=float(row.ease_factor or 2.5),
-                            )
-                        )
-                        continue
-                    inserted = await db.execute(
-                        text(
-                            """
-                            INSERT INTO saarthi_flashcards
-                                (user_id, topic, front, back, difficulty, interval, ease_factor, next_review_at)
-                            VALUES
-                                (:uid, :topic, :front, :back, :diff, 1, 2.5, now())
-                            RETURNING id, topic, front, back, difficulty, interval, ease_factor, next_review_at
-                            """
-                        ),
-                        {
-                            "uid": user_id,
-                            "topic": deck_topic,
-                            "front": c.front,
-                            "back": c.back,
-                            "diff": c.difficulty,
-                        },
-                    )
-                    new_row = inserted.first()
-                    if new_row:
-                        persisted.append(_row_to_flashcard(new_row))
-                await db.commit()
-                if persisted:
-                    cards = persisted
-            except Exception as persist_err:
-                logger.warning("flashcard persist skipped: %s", persist_err)
-
-        return FlashcardDeckResponse(
-            topic=deck_topic,
-            cards=cards,
-            generatedAt=now.isoformat(),
-        )
-    except Exception as e:
-        logger.exception("Flashcard generation failed: %s", e)
-        return FlashcardDeckResponse(
-            topic=body.topic, cards=[],
-            generatedAt=datetime.now(timezone.utc).isoformat(),
-        )
+            db.add(record)
+        saved.append(record)
+    await db.flush()
+    cards = [_row_to_flashcard(record) for record in saved]
+    await db.commit()
+    return FlashcardDeckResponse(topic=deck_topic, cards=cards, generatedAt=now.isoformat())
 
 
 def compute_sm2_review(body: FlashcardReviewRequest) -> FlashcardReviewResponse:
@@ -929,40 +848,24 @@ def compute_sm2_review(body: FlashcardReviewRequest) -> FlashcardReviewResponse:
     return FlashcardReviewResponse(nextInterval=interval, nextEaseFactor=ef, nextReviewAt=next_review)
 
 
+
 async def review_flashcard(
-    body: FlashcardReviewRequest,
-    db: AsyncSession | None = None,
-    user_id: int | None = None,
+    body: FlashcardReviewRequest, *, db: AsyncSession, user_id: int,
 ) -> FlashcardReviewResponse:
-    """SM-2 numbers AND write them back so the next session uses them."""
-    result = compute_sm2_review(body)
-    if db is None or user_id is None:
-        return result
-    try:
-        card_id = int(body.cardId)
-    except (TypeError, ValueError):
-        return result
-    try:
-        from sqlalchemy import text
-        await db.execute(
-            text(
-                """
-                UPDATE saarthi_flashcards
-                SET interval = :interval,
-                    ease_factor = :ef,
-                    next_review_at = CAST(:nr AS timestamptz)
-                WHERE id = :id AND user_id = :uid
-                """
-            ),
-            {
-                "interval": result.nextInterval,
-                "ef": result.nextEaseFactor,
-                "nr": result.nextReviewAt,
-                "id": card_id,
-                "uid": user_id,
-            },
-        )
-        await db.commit()
-    except Exception as e:
-        logger.warning("flashcard review persist skipped: %s", e)
+    """Update only the signed-in user's saved card using its stored schedule."""
+    if not body.cardId.isascii() or not body.cardId.isdecimal() or len(body.cardId) > 10 or not 0 < int(body.cardId) <= 2147483647:
+        raise NotFoundError("Flashcard not found.")
+    card = await db.scalar(select(FlashcardRecord).where(
+        FlashcardRecord.id == int(body.cardId), FlashcardRecord.user_id == user_id,
+    ).with_for_update())
+    if card is None:
+        raise NotFoundError("Flashcard not found.")
+    result = compute_sm2_review(body.model_copy(update={
+        "currentInterval": card.interval,
+        "currentEaseFactor": card.ease_factor,
+    }))
+    card.interval = result.nextInterval
+    card.ease_factor = result.nextEaseFactor
+    card.next_review_at = datetime.fromisoformat(result.nextReviewAt)
+    await db.commit()
     return result

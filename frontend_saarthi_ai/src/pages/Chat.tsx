@@ -1,11 +1,12 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { Send, Sparkles, User, Bot, Loader2, BookOpen, Lightbulb, Code2, GraduationCap, Plus, Pencil, Trash2, Check, X, ThumbsUp, ThumbsDown } from 'lucide-react';
+import { Send, Sparkles, User, Bot, Loader2, BookOpen, Lightbulb, Code2, GraduationCap, Plus, Pencil, Trash2, Check, X, ThumbsUp, ThumbsDown, Layers } from 'lucide-react';
 import { api, getAllPages, type ChatAnswerMetadata, type ChatMessageItemResponse, type ConversationResponse, type ConversationDetailResponse, type EnrollmentWithCourseResponse, type ModuleResponse, type SendMessageResponse, type PaginatedResponse } from '../lib/api';
 import ConfirmModal from '../components/ConfirmModal';
 import EmptyState from '../components/EmptyState';
 import Pagination from '../components/Pagination';
 import AnswerSources from '../components/AnswerSources';
+import FlashcardsDialog, { type FlashcardSource } from '../components/FlashcardsDialog';
 import { renderAnswer } from '../lib/renderAnswer';
 import { streamChat } from '../lib/streamChat';
 import './Chat.css';
@@ -66,6 +67,7 @@ export default function ChatPage() {
     const [historyOffset, setHistoryOffset] = useState(0);
     const [historyTotal, setHistoryTotal] = useState(0);
     const [streamStatus, setStreamStatus] = useState('');
+    const [flashcards, setFlashcards] = useState<{ source?: FlashcardSource } | null>(null);
     const historyRequest = useRef(0);
     const endRef = useRef<HTMLDivElement>(null);
     const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -281,6 +283,13 @@ export default function ChatPage() {
     const displayMessages: Message[] = messages.length === 0 && !loadingChat
         ? [{ id: 'greeting', role: 'assistant', content: GREETING, timestamp: new Date() }] : messages;
 
+    function openFlashcards(message: Message) {
+        const courseTitle = courses.find((enrollment) => String(enrollment.courseId) === courseId)?.course.title;
+        const question = messages.find((item) => item.id === String(message.replyToId));
+        const topic = message.topic || question?.content.trim().split('\n')[0] || courseTitle || 'Tutor review';
+        setFlashcards({ source: { text: message.content, topic, courseTitle } });
+    }
+
     return (
         <div className="chat-page">
             <div className="chat-sidebar">
@@ -358,6 +367,11 @@ export default function ChatPage() {
             </div>
 
             <div className="chat-main">
+                <div className="chat-flashcards-bar">
+                    <button type="button" className="btn btn-outline btn-sm" aria-haspopup="dialog" onClick={() => setFlashcards({})}>
+                        <Layers size={16} aria-hidden="true" /> Flashcards
+                    </button>
+                </div>
                 {error && <div className="chat-error" role="alert">{error}</div>}
                 {loadingChat && messages.length === 0 ? (
                     <div className="chat-loading-state"><Loader2 size={24} className="animate-spin" /> Loading conversation...</div>
@@ -433,6 +447,11 @@ export default function ChatPage() {
                                                 </button>
                                                 {msg.rating && <span>Thanks for the feedback</span>}
                                             </div>
+                                        )}
+                                        {msg.role === 'assistant' && isSaved(msg) && msg.content.trim().length >= 10 && (
+                                            <button type="button" className="btn btn-outline btn-sm chat-make-flashcards" aria-haspopup="dialog" onClick={() => openFlashcards(msg)}>
+                                                <Layers size={15} aria-hidden="true" /> Make flashcards
+                                            </button>
                                         )}
                                     </div>
                                 </div>
@@ -512,6 +531,8 @@ export default function ChatPage() {
                     </>
                 )}
             </div>
+
+            {flashcards && <FlashcardsDialog source={flashcards.source} onClose={() => setFlashcards(null)} />}
 
             <ConfirmModal
                 open={deleteConfirmId !== null}

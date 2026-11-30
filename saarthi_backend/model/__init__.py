@@ -12,6 +12,7 @@ from .study_guide_model import StudyGuide, StudyGuidePrompt
 from .review_model import AnswerReview
 from .qa_review_model import QAReviewAction
 from .activity_model import ActivityEvent
+from .flashcard_model import FlashcardRecord
 
 __all__ = [
     "Base",
@@ -45,4 +46,5 @@ __all__ = [
     "AnswerReview",
     "QAReviewAction",
     "ActivityEvent",
+    "FlashcardRecord",
 ]
