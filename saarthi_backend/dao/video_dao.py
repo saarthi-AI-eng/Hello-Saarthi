@@ -13,30 +13,18 @@ class VideoDAO:
         return result.scalar_one_or_none()
 
     @staticmethod
-    async def list_all(
-        db: AsyncSession,
-        course_id: int | None = None,
-        limit: int = 100,
-        offset: int = 0,
-    ) -> list[Video]:
-        q = (
-            select(Video)
-            .order_by(Video.sort_order, Video.id)
-            .limit(limit)
-            .offset(offset)
-        )
+    async def list_page(
+        db: AsyncSession, *, course_id: int | None, allowed_courses: set[int] | None,
+        limit: int, offset: int,
+    ) -> tuple[list[Video], int]:
+        statement = select(Video)
+        if allowed_courses is not None:
+            statement = statement.where(Video.course_id.in_(allowed_courses))
         if course_id is not None:
-            q = q.where(Video.course_id == course_id)
-        result = await db.execute(q)
-        return list(result.scalars().all())
-
-    @staticmethod
-    async def count_all(db: AsyncSession, course_id: int | None = None) -> int:
-        q = select(func.count()).select_from(Video)
-        if course_id is not None:
-            q = q.where(Video.course_id == course_id)
-        r = await db.execute(q)
-        return r.scalar() or 0
+            statement = statement.where(Video.course_id == course_id)
+        total = await db.scalar(select(func.count()).select_from(statement.subquery())) or 0
+        rows = await db.scalars(statement.order_by(Video.sort_order, Video.id).offset(offset).limit(limit))
+        return list(rows), total
 
     @staticmethod
     async def create(
@@ -152,9 +140,11 @@ class VideoNoteDAO:
         return n
 
     @staticmethod
-    async def delete(db: AsyncSession, note_id: int, user_id: int) -> bool:
+    async def delete(db: AsyncSession, note_id: int, user_id: int, video_id: int) -> bool:
         result = await db.execute(
-            select(VideoNote).where(VideoNote.id == note_id, VideoNote.user_id == user_id)
+            select(VideoNote).where(
+                VideoNote.id == note_id, VideoNote.user_id == user_id, VideoNote.video_id == video_id,
+            )
         )
         n = result.scalar_one_or_none()
         if n:

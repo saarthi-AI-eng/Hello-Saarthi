@@ -919,7 +919,7 @@ export default function CourseDetailPage() {
         }
         if (item.type === 'video') {
             const v = videos.find((x) => x.title === item.description);
-            if (v) { navigate(`/videos/${v.id}`); return; }
+            if (v) { navigate(`/courses/${courseId}/videos/${v.id}?from=stream`); return; }
         }
         if (item.type === 'quiz') {
             const q = quizzes.find((x) => x.title === item.description);
@@ -1224,7 +1224,7 @@ export default function CourseDetailPage() {
                                                     onClick={() => {
                                                         if (item.itemType === 'assignment') setOpenAssignmentId(item.id);
                                                         else if (item.itemType === 'material') setViewingMaterial(item);
-                                                        else if (item.itemType === 'video') navigate(`/videos/${item.id}`);
+                                                        else if (item.itemType === 'video') navigate(`/courses/${courseId}/videos/${item.id}`);
                                                         else openQuiz(item.id);
                                                     }}
                                                 >

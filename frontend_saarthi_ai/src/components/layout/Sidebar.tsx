@@ -176,6 +176,7 @@ export default function Sidebar() {
             <nav className="sidebar-nav">
                 <div className="sidebar-nav-group">
                     {navItems.map((item, idx) => {
+                        if (role === 'student' && item.path === '/videos') return null;
                         const Icon = ICON_MAP[item.path] || item.icon;
                         const isActive = location.pathname.startsWith(item.path);
                         const isDragOver = dragOverIdx === idx;

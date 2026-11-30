@@ -101,3 +101,41 @@ async def test_resource_activity_is_scoped_and_updates_readership_and_progress(a
         assert progress["monthly"]["videoOpens"] == 1
         assert progress["courses"][0]["coverage"] == 100
         assert progress["courses"][0]["estimatedCompletionDate"] is None
+
+
+@pytest.mark.asyncio
+async def test_video_listing_playback_and_notes_follow_course_access(activity_client, db_session):
+    db_session.add_all([
+        Video(id=62, course_id=11, title="Practice", duration_seconds=120, url="/practice.mp4"),
+        Video(id=63, course_id=22, title="Other lecture", duration_seconds=120, url="/other.mp4"),
+    ])
+    await db_session.commit()
+    async with activity_client(3) as outsider:
+        assert (await outsider.get("/api/videos")).json()["items"] == []
+        assert (await outsider.get("/api/videos", params={"course_id": 11})).status_code == 403
+        for suffix in ("", "/notes", "/progress"):
+            assert (await outsider.get(f"/api/videos/61{suffix}")).status_code == 404
+
+    async with activity_client(5) as other_teacher:
+        assert (await other_teacher.delete("/api/videos/61")).status_code == 403
+
+    async with activity_client(1) as member:
+        listing = (await member.get("/api/videos", params={"limit": 1})).json()
+        assert listing["total"] == 2 and [item["id"] for item in listing["items"]] == ["61"]
+        assert (await member.get("/api/videos/61")).status_code == 200
+        assert (await member.put("/api/videos/61/progress", json={"positionSeconds": 7})).status_code == 200
+        assert (await member.get("/api/videos/61/progress")).json()["positionSeconds"] == 7
+        note_response = await member.post("/api/videos/61/notes", json={"timeSeconds": 7, "text": "Sampling"})
+        assert note_response.status_code == 201
+        note_id = note_response.json()["id"]
+        assert (await member.delete(f"/api/videos/62/notes/{note_id}")).status_code == 204
+        assert len((await member.get("/api/videos/61/notes")).json()) == 1
+
+    async with activity_client(2) as classmate:
+        assert (await classmate.delete(f"/api/videos/61/notes/{note_id}")).status_code == 204
+        assert (await classmate.get("/api/videos/61/notes")).json() == []
+
+    async with activity_client(1) as member:
+        assert (await member.get("/api/videos/61/notes")).json()[0]["timeSeconds"] == 7
+        assert (await member.delete(f"/api/videos/61/notes/{note_id}")).status_code == 204
+        assert (await member.get("/api/videos/61/notes")).json() == []

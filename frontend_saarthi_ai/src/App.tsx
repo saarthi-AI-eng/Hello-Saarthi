@@ -54,8 +54,9 @@ function App() {
           <Route path="/quiz" element={<StudentOnly><QuizPage /></StudentOnly>} />
           {/* Teachers use it too: they review their students' submissions here. */}
           <Route path="/code-lab" element={<CodeLabPage />} />
-          <Route path="/videos" element={<VideosPage />} />
+          <Route path="/videos" element={<VideoLibraryRoute />} />
           <Route path="/videos/:id" element={<VideoPlayerPage />} />
+          <Route path="/courses/:courseId/videos/:id" element={<VideoPlayerPage />} />
           <Route path="/progress" element={<ProgressPage />} />
           <Route path="/notes" element={<Navigate to="/study-material" replace />} />
           <Route path="/study-material" element={<StudentOnly><StudyMaterialPage /></StudentOnly>} />
@@ -96,6 +97,11 @@ function PublicOnly({ children }: { children: ReactElement }) {
 function JoinRedirect() {
   const { search } = useLocation();
   return <Navigate to={`/courses${search}`} replace />;
+}
+
+function VideoLibraryRoute() {
+  const role = useAuthStore((s) => s.user?.role);
+  return role === "student" ? <Navigate to="/courses" replace /> : <VideosPage />;
 }
 
 function LegacyAssignmentRedirect() {

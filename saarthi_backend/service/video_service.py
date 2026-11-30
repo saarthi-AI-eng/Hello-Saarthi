@@ -11,10 +11,12 @@ async def list_videos(
     course_id: int | None = None,
     limit: int = 100,
     offset: int = 0,
+    *,
+    allowed_courses: set[int] | None = None,
 ) -> tuple[list[Video], int]:
-    items = await VideoDAO.list_all(db, course_id=course_id, limit=limit, offset=offset)
-    total = await VideoDAO.count_all(db, course_id=course_id)
-    return items, total
+    return await VideoDAO.list_page(
+        db, course_id=course_id, allowed_courses=allowed_courses, limit=limit, offset=offset,
+    )
 
 
 async def get_video(db: AsyncSession, video_id: int) -> Video | None:
@@ -85,5 +87,5 @@ async def create_video_note(
     return await VideoNoteDAO.create(db, user_id, video_id, time_seconds=time_seconds, text=text)
 
 
-async def delete_video_note(db: AsyncSession, note_id: int, user_id: int) -> bool:
-    return await VideoNoteDAO.delete(db, note_id, user_id)
+async def delete_video_note(db: AsyncSession, note_id: int, user_id: int, video_id: int) -> bool:
+    return await VideoNoteDAO.delete(db, note_id, user_id, video_id)

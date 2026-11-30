@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Play, Pause, RotateCcw, Volume2, Settings, Maximize, MessageCircle, FileText, CheckCircle2, ChevronRight, Clock, Plus } from 'lucide-react';
 import { api, type VideoResponse, type VideoNoteResponse } from '../lib/api';
 import { useResourceActivity } from '../lib/useResourceActivity';
@@ -29,7 +29,7 @@ function parseChapters(chaptersJson?: string | null): Chapter[] {
 }
 
 export default function VideoPlayerPage() {
-    const { id } = useParams<{ id: string }>();
+    const { id, courseId } = useParams<{ id: string; courseId: string }>();
     const navigate = useNavigate();
     const [searchParams] = useSearchParams();
     const timestamp = searchParams.get('t');
@@ -51,9 +51,15 @@ export default function VideoPlayerPage() {
     const [activeTab, setActiveTab] = useState<'notes' | 'discussion'>('notes');
 
     const current = result?.id === id ? result : null;
-    const video = current?.video ?? null;
+    const video = current?.video && (!courseId || current.video.courseId === courseId) ? current.video : null;
     const loading = Boolean(id && !current);
     const error = id ? current?.error : 'Invalid video';
+    const parentCourse = courseId ?? video?.courseId;
+    const fromStream = searchParams.get('from') === 'stream';
+    const backPath = parentCourse
+        ? `/courses/${parentCourse}${fromStream ? '' : '?tab=classwork'}`
+        : isStudent ? '/courses' : '/videos';
+    const backLabel = parentCourse ? (fromStream ? 'Back to Stream' : 'Back to Classwork') : isStudent ? 'Back to My Courses' : 'Back to Library';
     const isEmbed = Boolean(video?.embedUrl);
     const chapters: Chapter[] = video ? parseChapters(video.chaptersJson) : [];
     const duration = video?.durationSeconds ?? 0;
@@ -142,13 +148,16 @@ export default function VideoPlayerPage() {
             </div>
         );
     }
+    if (isStudent && !courseId && video?.courseId) {
+        return <Navigate to={`/courses/${video.courseId}/videos/${video.id}${searchParams.size ? '?' + searchParams.toString() : ''}`} replace />;
+    }
     if (error || !video) {
         return (
             <div className="video-player-page">
                 <div className="video-error-state">
                     <p>{error || 'Video not found'}</p>
-                    <button type="button" className="btn btn-primary" onClick={() => navigate('/videos')}>
-                        ← Back to Library
+                    <button type="button" className="btn btn-primary" onClick={() => navigate(backPath)}>
+                        ← {backLabel}
                     </button>
                 </div>
             </div>
@@ -159,8 +168,8 @@ export default function VideoPlayerPage() {
         <div className="video-player-page">
             <div className="video-main-area">
                 <div className="video-header">
-                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => navigate('/videos')}>
-                        ← Back to Library
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => navigate(backPath)}>
+                        ← {backLabel}
                     </button>
                     <h1>{video.title}</h1>
                 </div>
