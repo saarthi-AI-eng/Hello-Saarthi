@@ -8,11 +8,9 @@ import { useAuthStore } from '../../stores/auth.store';
 const LIST_SIZE = 10;
 const POLL_MS = 60_000;
 
-/** Old assignment notifications link to /courses/{id}/assignments/{aid}, which has no page; open the course instead. */
 function toAppPath(link?: string | null): string | null {
-    if (!link || !link.startsWith('/')) return null;
-    const assignment = link.match(/^(\/courses\/[^/]+)\/assignments\/[^/]+$/);
-    return assignment ? assignment[1] : link;
+    if (!link || !link.startsWith('/') || link.startsWith('//') || link.includes('\\')) return null;
+    return link;
 }
 
 function timeAgo(iso: string): string {

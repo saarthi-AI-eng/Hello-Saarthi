@@ -1,5 +1,5 @@
 import { useEffect, type ReactElement } from 'react';
-import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, useLocation, useParams } from 'react-router-dom';
 import AppShell from './components/layout/AppShell';
 import AIChatbot from './components/AIChatbot';
 import { ToastProvider } from './components/Toast';
@@ -49,6 +49,7 @@ function App() {
           <Route path="/join" element={<JoinRedirect />} />
           <Route path="/courses/join" element={<JoinRedirect />} />
           <Route path="/courses/:id" element={<CourseDetailPage />} />
+          <Route path="/courses/:id/assignments/:assignmentId" element={<LegacyAssignmentRedirect />} />
           <Route path="/chat" element={<StudentOnly><ChatPage /></StudentOnly>} />
           <Route path="/quiz" element={<StudentOnly><QuizPage /></StudentOnly>} />
           {/* Teachers use it too: they review their students' submissions here. */}
@@ -95,6 +96,14 @@ function PublicOnly({ children }: { children: ReactElement }) {
 function JoinRedirect() {
   const { search } = useLocation();
   return <Navigate to={`/courses${search}`} replace />;
+}
+
+function LegacyAssignmentRedirect() {
+  const { id, assignmentId } = useParams();
+  if (!id || !assignmentId || !/^\d+$/.test(id) || !/^\d+$/.test(assignmentId)) {
+    return <Navigate to="/courses" replace />;
+  }
+  return <Navigate to={`/courses/${id}?tab=classwork&assignment=${assignmentId}`} replace />;
 }
 
 /** Student-only pages: teachers land on their class analytics instead,

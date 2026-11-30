@@ -27,6 +27,7 @@ import AnswerSources from '../components/AnswerSources';
 import { useResourceActivity } from '../lib/useResourceActivity';
 import { streamChat } from '../lib/streamChat';
 import type { ChatAnswerMetadata, ConversationResponse } from '../lib/api';
+import { classworkTopic, formatClassworkDate, groupClasswork } from '../lib/classwork';
 import './CourseDetail.css';
 
 const MaterialPdf = lazy(() => import('../components/MaterialPdf'));
@@ -68,6 +69,7 @@ interface VideoLecture {
     thumbnail: string;
     url: string;
     watched: boolean;
+    sortOrder: number;
     createdAt: string;
     topic: string;
 }
@@ -98,6 +100,19 @@ const tabs = [
 ];
 
 type ModalType = 'assignment' | 'material' | 'video' | 'topic' | null;
+type ClassworkDraft = {
+    title?: string;
+    description?: string;
+    dueLocal?: string;
+    hardDeadline?: boolean;
+    points?: number;
+    attachments?: AssignmentAttachment[];
+    pendingLink?: AssignmentAttachment | null;
+    topic?: string;
+    type?: string;
+    url?: string;
+    duration?: string;
+};
 
 /** Classwork filter: resource types A notes, B video, C exercise, D code, plus work and bookmarks. */
 const CLASSWORK_FILTERS = [
@@ -136,14 +151,13 @@ function mapAssignment(a: AssignmentResponse): Assignment {
 }
 
 function mapMaterial(m: MaterialResponse): Material {
-    const created = new Date(m.createdAt);
     return {
         id: m.id,
         title: m.title,
         description: m.description ?? '',
         type: m.type as Material['type'],
         url: m.url,
-        createdAt: Number.isNaN(created.getTime()) ? m.createdAt : created.toLocaleDateString(undefined, { dateStyle: 'medium' }),
+        createdAt: m.createdAt,
         topic: m.topic ?? 'No topic',
     };
 }
@@ -159,6 +173,7 @@ function mapVideo(v: VideoResponse): VideoLecture {
         thumbnail: '🎬',
         url: v.url,
         watched: false,
+        sortOrder: v.sortOrder,
         createdAt: '',
         topic: v.topic ?? 'No topic',
     };
@@ -173,8 +188,7 @@ function parseDuration(text: string | undefined): number {
 }
 
 function mapStreamItem(s: StreamItemResponse): StreamItem {
-    let raw = s.description || '';
-    let description = raw;
+    let description = s.description || '';
     let comments: { id: string, text: string, author: string, createdAt: string }[] = [];
     let attachments: { name: string, url?: string, materialId?: string }[] = [];
 
@@ -217,8 +231,17 @@ export default function CourseDetailPage() {
     const [courseLoading, setCourseLoading] = useState(true);
     const [courseError, setCourseError] = useState<string | null>(null);
     const [searchParams, setSearchParams] = useSearchParams();
-    const [activeTab, setActiveTab] = useState(() => searchParams.get('tab') === 'classwork' ? 'classwork' : 'stream');
+    const requestedTab = searchParams.get('tab');
+    const activeTab = requestedTab && ['classwork', 'people', 'review', 'queries'].includes(requestedTab)
+        ? requestedTab : 'stream';
+    function setActiveTab(tab: string) {
+        const next = new URLSearchParams(searchParams);
+        if (tab === 'stream') next.delete('tab');
+        else next.set('tab', tab);
+        setSearchParams(next, { replace: true });
+    }
     const [assignments, setAssignments] = useState<Assignment[]>([]);
+    const [assignmentLoad, setAssignmentLoad] = useState<{ courseId: string; ok: boolean } | null>(null);
     const [materials, setMaterials] = useState<Material[]>([]);
     const [materialsLoadedFor, setMaterialsLoadedFor] = useState<string | null>(null);
     const [stream, setStream] = useState<StreamItem[]>([]);
@@ -234,7 +257,6 @@ export default function CourseDetailPage() {
     const [editingPrerequisites, setEditingPrerequisites] = useState<{ courseId: string; moduleId: string } | null>(null);
     const [reorderingModules, setReorderingModules] = useState(false);
     const topics = modules.map((m) => m.title);
-    const requiredTopics = new Set(modules.flatMap((module) => module.prerequisiteIds ?? []));
     const [bookmarks, setBookmarks] = useState<BookmarkResponse[]>([]);
     const [classworkFilter, setClassworkFilter] = useState<ClassworkFilter>('all');
     const [showQuizEditor, setShowQuizEditor] = useState(false);
@@ -254,13 +276,21 @@ export default function CourseDetailPage() {
         return () => { cancelled = true; };
     }, [courseId]);
 
-    // Classwork groups assignments and materials by topic, so it needs every item, not one page.
+    // Load the full course lists before organizing Classwork.
     useEffect(() => {
         if (!courseId) return;
         let cancelled = false;
         getAllPages<AssignmentResponse>(`/courses/${courseId}/assignments`)
-            .then((items) => { if (!cancelled) setAssignments(items.map(mapAssignment)); })
-            .catch(() => { if (!cancelled) setAssignments([]); });
+            .then((items) => {
+                if (cancelled) return;
+                setAssignments(items.map(mapAssignment));
+                setAssignmentLoad({ courseId, ok: true });
+            })
+            .catch(() => {
+                if (cancelled) return;
+                setAssignments([]);
+                setAssignmentLoad({ courseId, ok: false });
+            });
         return () => { cancelled = true; };
     }, [courseId]);
 
@@ -277,8 +307,8 @@ export default function CourseDetailPage() {
     useEffect(() => {
         if (!courseId) return;
         let cancelled = false;
-        api.get<PaginatedResponse<VideoResponse>>('/videos', { course_id: courseId, limit: 100, offset: 0 })
-            .then((r) => { if (!cancelled) setVideos((r.items || []).map(mapVideo)); })
+        getAllPages<VideoResponse>('/videos', { course_id: courseId })
+            .then((items) => { if (!cancelled) setVideos(items.map(mapVideo)); })
             .catch(() => { if (!cancelled) setVideos([]); });
         return () => { cancelled = true; };
     }, [courseId]);
@@ -338,7 +368,7 @@ export default function CourseDetailPage() {
     };
 
     const deleteModule = async (m: ModuleResponse) => {
-        if (!window.confirm(`Delete the topic "${m.title}"? Its work stays in the course under "No topic".`)) return;
+        if (!window.confirm(`Delete the topic "${m.title}"? Its work stays in the course without a topic.`)) return;
         try {
             await api.delete(`/courses/${courseId}/modules/${m.id}`);
             setModules((prev) => prev.filter((x) => x.id !== m.id).map((x) => ({
@@ -391,10 +421,19 @@ export default function CourseDetailPage() {
 
     // Modal
     const [modalType, setModalType] = useState<ModalType>(null);
-    const [editItem, setEditItem] = useState<any>(null);
-    const [formData, setFormData] = useState<any>({});
+    const [editItem, setEditItem] = useState<Assignment | Material | null>(null);
+    const [formData, setFormData] = useState<ClassworkDraft>({});
     const [createMenuOpen, setCreateMenuOpen] = useState(false);
-    const [openAssignmentId, setOpenAssignmentId] = useState<string | null>(null);
+    const openAssignmentId = searchParams.get('assignment');
+    const openAssignment = openAssignmentId && assignmentLoad?.courseId === courseId
+        ? assignments.find(({ id }) => id === openAssignmentId)
+        : undefined;
+    function setOpenAssignmentId(id: string | null) {
+        const next = new URLSearchParams(searchParams);
+        if (id) next.set('assignment', id);
+        else next.delete('assignment');
+        setSearchParams(next, { replace: true });
+    }
     const [showMyWork, setShowMyWork] = useState(false);
     const requestedMaterial = searchParams.get('material');
     const requestedPage = Number(searchParams.get('page'));
@@ -492,21 +531,20 @@ export default function CourseDetailPage() {
             setIsComposing(false);
             setShowSuccessModal(true);
             setTimeout(() => setShowSuccessModal(false), 3000);
-        } catch (e: any) {
-            console.error('Failed to post announcement:', e.response?.data || e.message || e);
-            toast.showToast('Failed to post announcement', 'error');
+        } catch (error) {
+            toast.showToast(error instanceof Error ? error.message : 'Failed to post announcement', 'error');
         } finally {
             setIsPostingAnnouncement(false);
         }
     };
 
-    const openModal = (type: ModalType, item?: any) => {
+    const openModal = (type: ModalType, item?: Material | Assignment) => {
         setCreateMenuOpen(false);
         setModalType(type);
         setEditItem(item || null);
         setMaterialFormError(null);
         if (item) {
-            setFormData(type === 'assignment' ? { ...item, dueLocal: toDateTimeLocal(item.dueDate) } : { ...item });
+            setFormData('dueDate' in item ? { ...item, dueLocal: toDateTimeLocal(item.dueDate) } : { ...item });
         } else {
             if (type === 'assignment') setFormData({ title: '', description: '', dueLocal: '', hardDeadline: false, points: 100, attachments: [], topic: topics[0] || '' });
             if (type === 'material') setFormData({ title: '', description: '', type: 'pdf', url: '', topic: topics[0] || '' });
@@ -573,15 +611,16 @@ export default function CourseDetailPage() {
                 return;
             }
             // A new due date must not be in the past; an unchanged old one may stay when editing.
-            const dueChanged = !editItem || formData.dueLocal !== toDateTimeLocal(editItem.dueDate);
+            const originalDueDate = editItem && 'dueDate' in editItem ? editItem.dueDate : undefined;
+            const dueChanged = !originalDueDate || formData.dueLocal !== toDateTimeLocal(originalDueDate);
             if (dueChanged && new Date(formData.dueLocal).getTime() < Date.now() - 60_000) {
                 toast.showToast('The due date cannot be in the past', 'error');
                 return;
             }
             // A link typed in the box but not added with "Add link" is still attached.
             const attachments: AssignmentAttachment[] = [
-                ...((formData.attachments as AssignmentAttachment[] | undefined) ?? []),
-                ...(formData.pendingLink ? [formData.pendingLink as AssignmentAttachment] : []),
+                ...(formData.attachments ?? []),
+                ...(formData.pendingLink ? [formData.pendingLink] : []),
             ];
             try {
                 const topic = formData.topic && formData.topic !== 'No topic' ? formData.topic : undefined;
@@ -590,7 +629,7 @@ export default function CourseDetailPage() {
                     description: formData.description?.trim() || undefined,
                     // Store the exact moment (with time zone) so the server can enforce a hard deadline.
                     // An unchanged due date is sent back as stored, so the server sees no change.
-                    dueDate: dueChanged ? new Date(formData.dueLocal).toISOString() : editItem.dueDate,
+                    dueDate: dueChanged ? new Date(formData.dueLocal).toISOString() : originalDueDate,
                     hardDeadline: !!formData.hardDeadline,
                     // Empty string clears them on edit.
                     attachments: attachments.length ? JSON.stringify(attachments) : '',
@@ -653,20 +692,22 @@ export default function CourseDetailPage() {
         }
     };
 
+    const selectedMaterialId = viewingMaterial?.id;
+    const selectedMaterialUrl = viewingMaterial?.url;
     useEffect(() => {
         docChatSession.current = { conversationId: '' };
-        if (viewingMaterial) {
+        if (selectedMaterialId) {
             setDocChatMessages([]);
             setDocChatInput('');
             setDocChatFollowups([]);
             setDocChatSending(false);
         }
-    }, [viewingMaterial?.id]);
+    }, [selectedMaterialId]);
 
     // The API returns uploaded files as "/courses/{id}/materials/{mid}/file" (members-only route);
     // anything else is an external link. The type dropdown defaults to "pdf" even for images,
     // so the viewer decides by the downloaded file's real content type (docMime).
-    const isUploadedMaterial = (m: Material) => /\/materials\/\d+\/file$/.test(m.url) || /\/uploads\//.test(m.url);
+    const isUploadedMaterial = (url: string) => /\/materials\/\d+\/file$/.test(url) || /\/uploads\//.test(url);
     const [docMime, setDocMime] = useState('');
     useResourceActivity('material', viewingMaterial?.id, () => Boolean(
         docPdfObjectUrl && !docPdfLoading && !docPdfError &&
@@ -674,7 +715,7 @@ export default function CourseDetailPage() {
     ));
 
     useEffect(() => {
-        if (!viewingMaterial || !courseId || !isUploadedMaterial(viewingMaterial)) {
+        if (!selectedMaterialId || !courseId || !selectedMaterialUrl || !isUploadedMaterial(selectedMaterialUrl)) {
             setDocPdfObjectUrl((prev) => {
                 if (prev) URL.revokeObjectURL(prev);
                 return null;
@@ -684,7 +725,7 @@ export default function CourseDetailPage() {
             return;
         }
         let cancelled = false;
-        const url = getMaterialFileUrl(courseId, viewingMaterial.id);
+        const url = getMaterialFileUrl(courseId, selectedMaterialId);
         setDocPdfError(null);
         setDocPdfLoading(true);
         setDocPdfObjectUrl((prev) => {
@@ -719,7 +760,7 @@ export default function CourseDetailPage() {
                 return null;
             });
         };
-    }, [viewingMaterial?.id, courseId, viewingMaterial?.type, viewingMaterial?.url]);
+    }, [selectedMaterialId, courseId, selectedMaterialUrl]);
 
     const sendDocChatMessage = async () => {
         if (!viewingMaterial || !docChatInput.trim() || docChatSending) return;
@@ -926,7 +967,7 @@ export default function CourseDetailPage() {
                     if (material) {
                         return (
                             <button key={i} type="button" className="cd-feed-attachment" onClick={(e) => { e.stopPropagation(); setViewingMaterial(material); }}>
-                                {isUploadedMaterial(material) && (
+                                {isUploadedMaterial(material.url) && (
                                     <AuthImage src={getMaterialFileUrl(courseId, material.id)} alt={material.title} className="cd-feed-attachment-img" />
                                 )}
                                 <span className="cd-feed-attachment-name"><Paperclip size={13} /> {material.title}</span>
@@ -951,34 +992,19 @@ export default function CourseDetailPage() {
         );
     };
 
-    // Calculate Items by Topic
-    const itemsByTopic: Record<string, any[]> = {};
-    topics.forEach(t => itemsByTopic[t] = []);
-    itemsByTopic['No topic'] = [];
-
-    assignments.forEach(a => {
-        const topic = a.topic && topics.includes(a.topic) ? a.topic : 'No topic';
-        itemsByTopic[topic].push({ ...a, itemType: 'assignment' });
-    });
-    materials.forEach(m => {
-        const topic = m.topic && topics.includes(m.topic) ? m.topic : 'No topic';
-        itemsByTopic[topic].push({ ...m, itemType: 'material' });
-    });
-    videos.forEach(v => {
-        const topic = v.topic && topics.includes(v.topic) ? v.topic : 'No topic';
-        itemsByTopic[topic].push({ ...v, itemType: 'video' });
-    });
-    quizzes.forEach(q => {
-        const topic = q.topic && topics.includes(q.topic) ? q.topic : 'No topic';
-        itemsByTopic[topic].push({ ...q, itemType: 'quiz' });
-    });
-    // Content browser: show one kind of resource, or only bookmarked ones.
-    Object.keys(itemsByTopic).forEach((t) => {
-        itemsByTopic[t] = itemsByTopic[t].filter((item) =>
-            classworkFilter === 'all' ? true
-                : classworkFilter === 'bookmarked' ? !!bookmarkFor(item.itemType, item.id)
-                    : itemKind(item) === classworkFilter);
-    });
+    const grouped = groupClasswork(assignments, materials, videos);
+    const classworkSections = [
+        { title: 'Assignments', items: grouped.assignments },
+        { title: 'Materials', items: grouped.materials },
+        { title: 'Videos', items: grouped.videos },
+        { title: 'Quizzes', items: quizzes.map((quiz) => ({ ...quiz, itemType: 'quiz' as const })) },
+    ].map(({ title, items }) => ({
+        title,
+        items: items.filter((item) =>
+            classworkFilter === 'all' || (classworkFilter === 'bookmarked'
+                ? Boolean(bookmarkFor(item.itemType, item.id))
+                : itemKind(item) === classworkFilter)),
+    })).filter(({ items }) => items.length);
 
     if (courseLoading && !course) {
         return <div className="cd-page"><div className="cd-loading">Loading course…</div></div>;
@@ -1170,163 +1196,171 @@ export default function CourseDetailPage() {
                     </div>
 
                     <div className="cd-topics-view">
-                        {classworkFilter !== 'all' && Object.values(itemsByTopic).every((list) => list.length === 0) && (
+                        {classworkSections.length === 0 && (
                             <div className="cd-cw-empty">
-                                {classworkFilter === 'bookmarked' ? 'No bookmarks yet. Use the bookmark icon on any item to save it here.' : 'Nothing of this type in the course yet.'}
+                                {classworkFilter === 'bookmarked'
+                                    ? 'No bookmarks yet. Use the bookmark icon on an item to save it here.'
+                                    : classworkFilter === 'all'
+                                        ? 'No classwork has been posted yet.'
+                                        : 'Nothing of this type in the course yet.'}
                             </div>
                         )}
-                        {topics.concat('No topic').map(topic => {
-                            const items = itemsByTopic[topic];
-                            const moduleIndex = modules.findIndex((m) => m.title === topic);
-                            const module = modules[moduleIndex];
-                            const prerequisiteTopics = module ? modules.filter((entry) => module.prerequisiteIds?.includes(entry.id)) : [];
-                            const isEditorOpen = editingPrerequisites?.courseId === courseId && editingPrerequisites.moduleId === module?.id;
-                            const shownAsPrerequisite = module && requiredTopics.has(module.id);
-                            if (items.length === 0 && (topic === 'No topic' || classworkFilter !== 'all' || (!isInstructor && !shownAsPrerequisite))) return null;
-
-                            return (
-                                <div key={topic} className="cd-topic-group">
-                                    <div className="cd-topic-head">
-                                        <h2 className="cd-topic-title" id={module ? `course-topic-${module.id}` : undefined} tabIndex={module ? -1 : undefined}>{topic}</h2>
-                                        {isInstructor && module && classworkFilter === 'all' && (
-                                            <div className="cd-topic-actions">
-                                                <button type="button" className="btn-icon" title="Move up" aria-label={`Move ${topic} up`} disabled={reorderingModules || moduleIndex === 0} onClick={() => moveModule(moduleIndex, -1)}><ChevronUp size={16} /></button>
-                                                <button type="button" className="btn-icon" title="Move down" aria-label={`Move ${topic} down`} disabled={reorderingModules || moduleIndex === modules.length - 1} onClick={() => moveModule(moduleIndex, 1)}><ChevronDown size={16} /></button>
-                                                <button type="button" className="btn-icon" title="Rename" aria-label={`Rename ${topic}`} onClick={() => renameModule(module)}><Pencil size={15} /></button>
-                                                <button type="button" className="btn-icon" title="Prerequisites" aria-label={`Edit prerequisites for ${topic}`}
-                                                    aria-expanded={isEditorOpen} onClick={() => setEditingPrerequisites(isEditorOpen ? null : { courseId, moduleId: module.id })}><LinkIcon size={15} /></button>
-                                                <button type="button" className="btn-icon" title="Delete topic" aria-label={`Delete ${topic}`} onClick={() => deleteModule(module)}><Trash2 size={15} /></button>
-                                            </div>
-                                        )}
-                                    </div>
-                                    {prerequisiteTopics.length > 0 && <div className="cd-topic-prerequisites">
-                                        <span>Study first</span>
-                                        <ul aria-label={`Prerequisites for ${topic}`}>
-                                            {prerequisiteTopics.map((entry) => <li key={entry.id}>
-                                                {classworkFilter === 'all' ? <a href={`#course-topic-${entry.id}`}
-                                                    onClick={() => document.getElementById(`course-topic-${entry.id}`)?.focus()}>{entry.title}</a> : entry.title}
-                                            </li>)}
-                                        </ul>
-                                    </div>}
-                                    {module && isEditorOpen && <ModulePrerequisites key={module.id} module={module} modules={modules}
-                                        onCancel={() => setEditingPrerequisites(null)} onSave={async (prerequisiteIds) => {
-                                            const updated = await api.patch<ModuleResponse>(`/courses/${courseId}/modules/${module.id}`, { prerequisiteIds: prerequisiteIds.map(Number) });
-                                            setModules((items) => items.map((item) => item.id === updated.id ? { ...item, prerequisiteIds: updated.prerequisiteIds } : item));
-                                            setEditingPrerequisites((current) => current?.moduleId === updated.id ? null : current);
-                                            toast.showToast('Prerequisites saved');
-                                        }} />}
-                                    <div className="cd-topic-items">
-                                        {items.map(item => (
-                                            <div key={item.id} className="cd-cw-item">
-                                                <div className="cd-cw-item-left">
-                                                    <div className="cd-cw-icon" style={{ backgroundColor: item.itemType === 'assignment' ? 'var(--primary)' : 'var(--gray-500)' }}>
-                                                        {item.itemType === 'assignment' && <FileText size={18} color="white" />}
-                                                        {item.itemType === 'material' && <BookOpen size={18} color="white" />}
-                                                        {item.itemType === 'video' && <Video size={18} color="white" />}
-                                                        {item.itemType === 'quiz' && <ListChecks size={18} color="white" />}
-                                                    </div>
-                                                    <button
-                                                        type="button"
-                                                        className="cd-cw-title cd-cw-title-link"
-                                                        onClick={() => {
-                                                            if (item.itemType === 'assignment') setOpenAssignmentId(item.id);
-                                                            else if (item.itemType === 'material') setViewingMaterial(item);
-                                                            else if (item.itemType === 'video') navigate(`/videos/${item.id}`);
-                                                            else openQuiz(item.id);
-                                                        }}
-                                                    >
-                                                        {item.title}
-                                                    </button>
-                                                    {item.itemType === 'material' && (item.type === 'exercise' || item.type === 'code') && (
-                                                        <span className="badge badge-info">{item.type === 'exercise' ? 'Exercise' : 'Code'}</span>
-                                                    )}
+                        {classworkSections.map(({ title, items }) => (
+                            <section key={title} className="cd-topic-group" aria-label={title}>
+                                <div className="cd-topic-head"><h2 className="cd-topic-title">{title}</h2></div>
+                                <div className="cd-topic-items">
+                                    {items.map(item => (
+                                        <div key={item.id} className="cd-cw-item">
+                                            <div className="cd-cw-item-left">
+                                                <div className="cd-cw-icon" style={{ backgroundColor: item.itemType === 'assignment' ? 'var(--primary)' : 'var(--gray-500)' }}>
+                                                    {item.itemType === 'assignment' && <FileText size={18} color="white" />}
+                                                    {item.itemType === 'material' && <BookOpen size={18} color="white" />}
+                                                    {item.itemType === 'video' && <Video size={18} color="white" />}
+                                                    {item.itemType === 'quiz' && <ListChecks size={18} color="white" />}
                                                 </div>
-                                                <div className="cd-cw-item-right">
-                                                    {item.itemType === 'quiz' && (
-                                                        <>
-                                                            <span className="cd-cw-due">
-                                                                {item.questionCount} questions · {item.durationMinutes} min
-                                                                {!isInstructor && item.attemptCount > 0 && ` · best ${Math.round(item.bestScore ?? 0)}%`}
-                                                            </span>
-                                                            {!isInstructor && (
-                                                                <button className="btn btn-outline btn-sm" onClick={() => openQuiz(item.id)}>
-                                                                    {item.attemptCount > 0 ? 'Retake' : 'Start'}
-                                                                </button>
-                                                            )}
-                                                        </>
-                                                    )}
-                                                    {item.itemType === 'assignment' && (
-                                                        <>
-                                                            <span className="cd-cw-due">Due {formatDue(item.dueDate)}</span>
-                                                            {!isInstructor && (() => {
-                                                                const st = statusLabel(item.status, item.submittedAt, item.dueDate, item.grade, item.points);
-                                                                return <span className={`cd-status cd-status-${st.tone}`}>{st.text}</span>;
-                                                            })()}
-                                                            {!isInstructor && item.status === 'pending' && !isClosed(item.dueDate, item.hardDeadline) && (
-                                                                <button className="btn btn-outline btn-sm" onClick={() => setOpenAssignmentId(item.id)}>
-                                                                    Submit
-                                                                </button>
-                                                            )}
-                                                            {isInstructor && (
-                                                                <button className="btn btn-outline btn-sm" onClick={() => setOpenAssignmentId(item.id)}>
-                                                                    Grade
-                                                                </button>
-                                                            )}
-                                                        </>
-                                                    )}
-                                                    {item.itemType === 'material' && (
-                                                        <>
-                                                            <span className="cd-cw-due">Posted {item.createdAt}</span>
-                                                            {isInstructor && (
-                                                                <>
-                                                                    <MaterialIndexBadge courseId={courseId} materialId={item.id} />
-                                                                    <button
-                                                                        type="button"
-                                                                        className="btn-icon"
-                                                                        onClick={() => openModal('material', item)}
-                                                                        title="Edit"
-                                                                    >
-                                                                        <Pencil size={16} />
-                                                                    </button>
-                                                                    <button
-                                                                        type="button"
-                                                                        className="btn-icon"
-                                                                        onClick={() => handleDeleteMaterialClick(item)}
-                                                                        disabled={deletingMaterialId === item.id}
-                                                                        title="Delete"
-                                                                    >
-                                                                        <Trash2 size={16} />
-                                                                    </button>
-                                                                </>
-                                                            )}
-                                                        </>
-                                                    )}
-                                                    {item.itemType !== 'material' && isInstructor && <button type="button" className="btn-icon" title="Delete" onClick={() => handleDeleteWork(item)}><Trash2 size={16} /></button>}
-                                                    {(() => {
-                                                        const saved = !!bookmarkFor(item.itemType, item.id);
-                                                        return (
-                                                            <button
-                                                                type="button"
-                                                                className={`btn-icon cd-bookmark-btn ${saved ? 'saved' : ''}`}
-                                                                title={saved ? 'Remove bookmark' : 'Bookmark'}
-                                                                aria-label={saved ? `Remove bookmark: ${item.title}` : `Bookmark ${item.title}`}
-                                                                aria-pressed={saved}
-                                                                onClick={() => toggleBookmark(item)}
-                                                            >
-                                                                <Bookmark size={16} fill={saved ? 'currentColor' : 'none'} />
+                                                <button
+                                                    type="button"
+                                                    className="cd-cw-title cd-cw-title-link"
+                                                    onClick={() => {
+                                                        if (item.itemType === 'assignment') setOpenAssignmentId(item.id);
+                                                        else if (item.itemType === 'material') setViewingMaterial(item);
+                                                        else if (item.itemType === 'video') navigate(`/videos/${item.id}`);
+                                                        else openQuiz(item.id);
+                                                    }}
+                                                >
+                                                    {item.title}
+                                                </button>
+                                                {classworkTopic(item.topic) && <span className="cd-cw-due">{classworkTopic(item.topic)}</span>}
+                                                {item.itemType === 'material' && (item.type === 'exercise' || item.type === 'code') && (
+                                                    <span className="badge badge-info">{item.type === 'exercise' ? 'Exercise' : 'Code'}</span>
+                                                )}
+                                            </div>
+                                            <div className="cd-cw-item-right">
+                                                {item.itemType === 'quiz' && (
+                                                    <>
+                                                        <span className="cd-cw-due">
+                                                            {item.questionCount} questions · {item.durationMinutes} min
+                                                            {!isInstructor && item.attemptCount > 0 && ` · best ${Math.round(item.bestScore ?? 0)}%`}
+                                                        </span>
+                                                        {!isInstructor && (
+                                                            <button className="btn btn-outline btn-sm" onClick={() => openQuiz(item.id)}>
+                                                                {item.attemptCount > 0 ? 'Retake' : 'Start'}
                                                             </button>
-                                                        );
-                                                    })()}
-                                                </div>
+                                                        )}
+                                                    </>
+                                                )}
+                                                {item.itemType === 'assignment' && (
+                                                    <>
+                                                        <span className="cd-cw-due">Due {formatDue(item.dueDate)}</span>
+                                                        {!isInstructor && (() => {
+                                                            const st = statusLabel(item.status, item.submittedAt, item.dueDate, item.grade, item.points);
+                                                            return <span className={`cd-status cd-status-${st.tone}`}>{st.text}</span>;
+                                                        })()}
+                                                        {!isInstructor && item.status === 'pending' && !isClosed(item.dueDate, item.hardDeadline) && (
+                                                            <button className="btn btn-outline btn-sm" onClick={() => setOpenAssignmentId(item.id)}>
+                                                                Submit
+                                                            </button>
+                                                        )}
+                                                        {isInstructor && (
+                                                            <button className="btn btn-outline btn-sm" onClick={() => setOpenAssignmentId(item.id)}>
+                                                                Grade
+                                                            </button>
+                                                        )}
+                                                    </>
+                                                )}
+                                                {item.itemType === 'material' && (
+                                                    <>
+                                                        {formatClassworkDate(item.createdAt) && <span className="cd-cw-due">Posted {formatClassworkDate(item.createdAt)}</span>}
+                                                        {isInstructor && (
+                                                            <>
+                                                                <MaterialIndexBadge courseId={courseId} materialId={item.id} />
+                                                                <button
+                                                                    type="button"
+                                                                    className="btn-icon"
+                                                                    onClick={() => openModal('material', item)}
+                                                                    title="Edit"
+                                                                >
+                                                                    <Pencil size={16} />
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    className="btn-icon"
+                                                                    onClick={() => handleDeleteMaterialClick(item)}
+                                                                    disabled={deletingMaterialId === item.id}
+                                                                    title="Delete"
+                                                                >
+                                                                    <Trash2 size={16} />
+                                                                </button>
+                                                            </>
+                                                        )}
+                                                    </>
+                                                )}
+                                                {item.itemType !== 'material' && isInstructor && <button type="button" className="btn-icon" title="Delete" onClick={() => handleDeleteWork(item)}><Trash2 size={16} /></button>}
+                                                {(() => {
+                                                    const saved = !!bookmarkFor(item.itemType, item.id);
+                                                    return (
+                                                        <button
+                                                            type="button"
+                                                            className={`btn-icon cd-bookmark-btn ${saved ? 'saved' : ''}`}
+                                                            title={saved ? 'Remove bookmark' : 'Bookmark'}
+                                                            aria-label={saved ? `Remove bookmark: ${item.title}` : `Bookmark ${item.title}`}
+                                                            aria-pressed={saved}
+                                                            onClick={() => toggleBookmark(item)}
+                                                        >
+                                                            <Bookmark size={16} fill={saved ? 'currentColor' : 'none'} />
+                                                        </button>
+                                                    );
+                                                })()}
                                             </div>
-                                        ))}
-                                        {isInstructor && items.length === 0 && (
-                                            <div className="cd-cw-empty">Students will see this topic once work is added to it</div>
-                                        )}
-                                    </div>
+                                        </div>
+                                    ))}
                                 </div>
-                            )
-                        })}
+                            </section>
+                        ))}
+                        {modules.length > 0 && (
+                            <details className="cd-topic-group cd-classwork-modules">
+                                <summary>Topics and prerequisites</summary>
+                                {modules.map((module, moduleIndex) => {
+                                    const topic = module.title;
+                                    const prerequisiteTopics = modules.filter((entry) => module.prerequisiteIds?.includes(entry.id));
+                                    const isEditorOpen = editingPrerequisites?.courseId === courseId
+                                        && editingPrerequisites?.moduleId === module.id;
+                                    return (
+                                        <section key={module.id}>
+                                            <div className="cd-topic-head">
+                                                <h2 className="cd-topic-title" id={module ? `course-topic-${module.id}` : undefined} tabIndex={module ? -1 : undefined}>{topic}</h2>
+                                                {isInstructor && (
+                                                    <div className="cd-topic-actions">
+                                                        <button type="button" className="btn-icon" title="Move up" aria-label={`Move ${topic} up`} disabled={reorderingModules || moduleIndex === 0} onClick={() => moveModule(moduleIndex, -1)}><ChevronUp size={16} /></button>
+                                                        <button type="button" className="btn-icon" title="Move down" aria-label={`Move ${topic} down`} disabled={reorderingModules || moduleIndex === modules.length - 1} onClick={() => moveModule(moduleIndex, 1)}><ChevronDown size={16} /></button>
+                                                        <button type="button" className="btn-icon" title="Rename" aria-label={`Rename ${topic}`} onClick={() => renameModule(module)}><Pencil size={15} /></button>
+                                                        <button type="button" className="btn-icon" title="Prerequisites" aria-label={`Edit prerequisites for ${topic}`}
+                                                            aria-expanded={isEditorOpen} onClick={() => setEditingPrerequisites(isEditorOpen ? null : { courseId, moduleId: module.id })}><LinkIcon size={15} /></button>
+                                                        <button type="button" className="btn-icon" title="Delete topic" aria-label={`Delete ${topic}`} onClick={() => deleteModule(module)}><Trash2 size={15} /></button>
+                                                    </div>
+                                                )}
+                                            </div>
+                                            {prerequisiteTopics.length > 0 && <div className="cd-topic-prerequisites">
+                                                <span>Study first</span>
+                                                <ul aria-label={`Prerequisites for ${topic}`}>
+                                                    {prerequisiteTopics.map((entry) => <li key={entry.id}>
+                                                        <a href={`#course-topic-${entry.id}`}
+                                                            onClick={() => document.getElementById(`course-topic-${entry.id}`)?.focus()}>{entry.title}</a>
+                                                    </li>)}
+                                                </ul>
+                                            </div>}
+                                            {isEditorOpen && <ModulePrerequisites key={module.id} module={module} modules={modules}
+                                                onCancel={() => setEditingPrerequisites(null)} onSave={async (prerequisiteIds) => {
+                                                    const updated = await api.patch<ModuleResponse>(`/courses/${courseId}/modules/${module.id}`, { prerequisiteIds: prerequisiteIds.map(Number) });
+                                                    setModules((items) => items.map((item) => item.id === updated.id ? { ...item, prerequisiteIds: updated.prerequisiteIds } : item));
+                                                    setEditingPrerequisites((current) => current?.moduleId === updated.id ? null : current);
+                                                    toast.showToast('Prerequisites saved');
+                                                }} />}
+                                        </section>
+                                    );
+                                })}
+                            </details>
+                        )}
                     </div>
                 </div>
             )}
@@ -1419,8 +1453,8 @@ export default function CourseDetailPage() {
                             {modalType === 'assignment' && (
                                 <AssignmentAttachmentsField
                                     value={formData.attachments || []}
-                                    onChange={(next) => setFormData((prev: Record<string, unknown>) => ({ ...prev, attachments: next }))}
-                                    onPendingLinkChange={(link) => setFormData((prev: Record<string, unknown>) => ({ ...prev, pendingLink: link }))}
+                                    onChange={(next) => setFormData((prev) => ({ ...prev, attachments: next }))}
+                                    onPendingLinkChange={(link) => setFormData((prev) => ({ ...prev, pendingLink: link }))}
                                 />
                             )}
 
@@ -1440,8 +1474,8 @@ export default function CourseDetailPage() {
                                         <label>File</label>
                                         <FileDropzone
                                             mode="upload"
-                                            onUploaded={(url) => setFormData((prev: Record<string, unknown>) => ({ ...prev, url: getUploadFullUrl(url) }))}
-                                            onClear={() => setFormData((prev: Record<string, unknown>) => ({ ...prev, url: '' }))}
+                                            onUploaded={(url) => setFormData((prev) => ({ ...prev, url: getUploadFullUrl(url) }))}
+                                            onClear={() => setFormData((prev) => ({ ...prev, url: '' }))}
                                             currentUrl={formData.url || null}
                                             maxSizeMB={20}
                                         />
@@ -1504,7 +1538,7 @@ export default function CourseDetailPage() {
                             <div className="cd-doc-view-header-actions">
                                 {/* The file route needs the login token, which a plain link cannot send,
                                     so open the copy already loaded in the page instead. */}
-                                {(docPdfObjectUrl || !isUploadedMaterial(viewingMaterial)) && (
+                                {(docPdfObjectUrl || !isUploadedMaterial(viewingMaterial.url)) && (
                                     <a
                                         href={(docMime === 'application/pdf' ? pdfPageUrl : docPdfObjectUrl) ?? viewingMaterial.url}
                                         target="_blank"
@@ -1521,7 +1555,7 @@ export default function CourseDetailPage() {
                         </header>
                         <div className="cd-doc-view-main">
                             <div className="cd-doc-view-pdf-wrap">
-                                {!isUploadedMaterial(viewingMaterial) ? (
+                                {!isUploadedMaterial(viewingMaterial.url) ? (
                                     <div className="cd-doc-view-fallback">
                                         <p>This material is a link.</p>
                                         <a href={viewingMaterial.url} target="_blank" rel="noopener noreferrer" className="btn btn-outline btn-sm">Open link</a>
@@ -1805,19 +1839,29 @@ export default function CourseDetailPage() {
                 </div>
             )}
 
-            {/* Assignment details: instructions, the student's own work, or the teacher's grading list */}
-            {(() => {
-                const a = assignments.find((x) => x.id === openAssignmentId);
-                return a && courseId ? (
-                    <AssignmentDialog
-                        courseId={courseId}
-                        assignment={a}
-                        isInstructor={isInstructor}
-                        onClose={() => setOpenAssignmentId(null)}
-                        onWorkChanged={(changes) => setAssignments((prev) => prev.map((x) => (x.id === a.id ? { ...x, ...changes } : x)))}
-                    />
-                ) : null;
-            })()}
+            {/* Assignment links stay open after refresh and use the course's authorized list. */}
+            {openAssignment && courseId && (
+                <AssignmentDialog
+                    key={openAssignment.id}
+                    courseId={courseId}
+                    assignment={openAssignment}
+                    isInstructor={isInstructor}
+                    onClose={() => setOpenAssignmentId(null)}
+                    onWorkChanged={(changes) => setAssignments((prev) => prev.map((item) => (
+                        item.id === openAssignment.id ? { ...item, ...changes } : item
+                    )))}
+                />
+            )}
+            {openAssignmentId && !openAssignment && (
+                <div className="cd-doc-view-overlay">
+                    <div className="cd-doc-view-fallback">
+                        {assignmentLoad?.courseId !== courseId ? <p role="status">Loading assignment…</p> : (
+                            <p role="alert">{assignmentLoad?.ok ? 'This assignment is unavailable in this course.' : 'Could not load assignments. Reload to try again.'}</p>
+                        )}
+                        <button type="button" className="btn btn-ghost" onClick={() => setOpenAssignmentId(null)}>Close</button>
+                    </div>
+                </div>
+            )}
 
             {showQuizEditor && courseId && (
                 <QuizEditor
