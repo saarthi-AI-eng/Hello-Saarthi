@@ -12,9 +12,11 @@ import CourseDetailPage from './pages/CourseDetail';
 import ChatPage from './pages/Chat';
 import QuizPage from './pages/Quiz';
 import CodeLabPage from './pages/CodeLab';
+import Submissions from './pages/Submissions';
 import VideosPage from './pages/Videos';
 import VideoPlayerPage from './pages/VideoPlayer';
 import ProgressPage from './pages/Progress';
+import ProductPage from './pages/Product';
 import StudyMaterialPage from './pages/StudyMaterial';
 import SearchPage from './pages/Search';
 import SettingsPage from './pages/settings/Settings';
@@ -54,10 +56,12 @@ function App() {
           <Route path="/quiz" element={<StudentOnly><QuizPage /></StudentOnly>} />
           {/* Teachers use it too: they review their students' submissions here. */}
           <Route path="/code-lab" element={<CodeLabPage />} />
+          <Route path="/coding-submissions" element={<Submissions />} />
           <Route path="/videos" element={<VideoLibraryRoute />} />
           <Route path="/videos/:id" element={<VideoPlayerPage />} />
           <Route path="/courses/:courseId/videos/:id" element={<VideoPlayerPage />} />
           <Route path="/progress" element={<ProgressPage />} />
+          <Route path="/product" element={<ProductPage />} />
           <Route path="/notes" element={<Navigate to="/study-material" replace />} />
           <Route path="/study-material" element={<StudentOnly><StudyMaterialPage /></StudentOnly>} />
           <Route path="/search" element={<SearchPage />} />

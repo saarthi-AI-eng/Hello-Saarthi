@@ -18,8 +18,9 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from saarthi_backend.dao.notification_dao import NotificationDAO
 from saarthi_backend.dao.review_dao import AnswerReviewDAO
-from saarthi_backend.model import ChatMessage, Conversation, Course, User
+from saarthi_backend.model import ChatMessage, Conversation, Course, Enrollment, User
 from saarthi_backend.model.review_model import AnswerReview
 from saarthi_backend.utils.exceptions import ForbiddenError, NotFoundError, ValidationError
 from saarthi_backend.utils.logging import get_logger
@@ -73,6 +74,59 @@ async def record_review(
         return None
 
 
+async def request_review(db: AsyncSession, user: User, message_id: int, concern: str) -> AnswerReview:
+    from src.safety.guard import scrub_pii
+
+    if user.role != "student":
+        raise ForbiddenError("Only students can request a review of their own answers.")
+    if not concern.strip():
+        raise ValidationError("Explain what you want your instructor to check.")
+    message = await db.scalar(
+        select(ChatMessage).join(Conversation).where(
+            ChatMessage.id == message_id, ChatMessage.role == "assistant", Conversation.user_id == user.id,
+        ).with_for_update(of=ChatMessage)
+    )
+    if message is None:
+        raise NotFoundError("Answer not found.")
+    if message.course_id is None or not await db.scalar(select(Enrollment.id).where(
+        Enrollment.course_id == message.course_id, Enrollment.user_id == user.id,
+    )):
+        raise ForbiddenError("Request a review from a course you are enrolled in.")
+    existing = await db.scalar(select(AnswerReview).where(AnswerReview.chat_message_id == message.id))
+    if existing is not None:
+        return existing
+
+    question = await db.get(ChatMessage, message.reply_to_id) if message.reply_to_id else None
+    names = [user.full_name] if user.full_name else []
+    prompt = question.content if question and question.conversation_id == message.conversation_id else "Saved tutor answer"
+    course = await db.get(Course, message.course_id)
+    result = await AnswerReviewDAO.create(
+        db, course_id=message.course_id, user_id=user.id, chat_message_id=message.id,
+        query=scrub_pii(prompt, names)[0][:2000], answer=scrub_pii(message.content, names)[0][:_MAX_ANSWER_CHARS],
+        student_concern=scrub_pii(concern.strip(), names)[0][:2000], source="student_request",
+    )
+    if course and course.owner_id:
+        await NotificationDAO.create(
+            db, course.owner_id, "answer_review", "Student requested an answer review",
+            "Open the AI review queue to read the student's question.",
+            f"/courses/{course.id}?tab=review",
+        )
+    return result
+
+
+async def student_reviews(db: AsyncSession, user: User, conversation_id: int) -> list[AnswerReview]:
+    if user.role != "student":
+        return []
+    conversation = await db.get(Conversation, conversation_id)
+    if conversation is None or conversation.user_id != user.id:
+        raise NotFoundError("Conversation not found.")
+    return list(await db.scalars(
+        select(AnswerReview).join(ChatMessage, AnswerReview.chat_message_id == ChatMessage.id)
+        .join(Enrollment, (Enrollment.course_id == AnswerReview.course_id) & (Enrollment.user_id == user.id))
+        .where(ChatMessage.conversation_id == conversation_id, AnswerReview.user_id == user.id)
+    ))
+
+
 async def require_course_staff(db: AsyncSession, user: User, course_id: int) -> Course:
     """Admin, or the teacher who owns the course."""
     if user.role not in ("admin", "teacher"):
@@ -93,17 +147,28 @@ async def get_review_for_staff(db: AsyncSession, user: User, review_id: int) -> 
     return review
 
 
-async def correct_review(db: AsyncSession, review: AnswerReview, correction: str, instructor_id: int) -> AnswerReview:
+async def correct_review(db: AsyncSession, review: AnswerReview, correction: str, instructor_id: int, source_reference: str = '') -> AnswerReview:
     """Save the instructor's answer, then make it retrievable. Caller commits first."""
     from datetime import datetime, timezone
 
     correction = (correction or "").strip()
     if len(correction) < 5:
         raise ValidationError("Write the correct answer (at least a sentence).", details=None)
+    was_corrected = review.status == "corrected"
     review.correction = correction[:4000]
+    if source_reference.strip():
+        review.source_reference = source_reference.strip()
     review.status = "corrected"
     review.corrected_by = instructor_id
     review.corrected_at = datetime.now(timezone.utc)
+    if not was_corrected and review.chat_message_id and review.user_id:
+        message = await db.get(ChatMessage, review.chat_message_id)
+        if message is not None:
+            await NotificationDAO.create(
+                db, review.user_id, "answer_review", "Your instructor corrected an answer",
+                "Open the saved conversation to read the correction.",
+                f"/chat?conversation={message.conversation_id}&answer={message.id}",
+            )
     await db.flush()
     return review
 
@@ -237,6 +302,8 @@ def review_to_dict(r: AnswerReview, student_name: str | None = None) -> dict:
         "status": r.status,
         "occurrences": r.occurrences,
         "correction": r.correction,
+        "studentConcern": r.student_concern,
+        "sourceReference": r.source_reference,
         "createdAt": r.created_at.isoformat() if r.created_at else "",
         "correctedAt": r.corrected_at.isoformat() if r.corrected_at else None,
     }

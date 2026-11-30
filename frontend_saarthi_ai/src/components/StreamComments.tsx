@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { MessageSquare, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
+import { formatStreamTimestamp } from '../lib/stream';
 import { useAuthStore } from '../stores/auth.store';
 import { useToast } from './Toast';
 
@@ -12,33 +13,31 @@ interface Comment {
     createdAt: string;
 }
 
-interface Props {
-    courseId: string;
-    itemId: string;
+type Props = ({ courseId: string; itemId: string; videoId?: never } | { videoId: string; courseId?: never; itemId?: never }) & {
     /** Teachers/admins can remove anyone's comment. */
     canModerate: boolean;
-}
+};
 
 /** Class comments under one stream post. Loaded when first opened. */
-export default function StreamComments({ courseId, itemId, canModerate }: Props) {
+export default function StreamComments({ courseId, itemId, videoId, canModerate }: Props) {
     const userId = useAuthStore((s) => s.user?.id);
     const { showToast } = useToast();
     const [comments, setComments] = useState<Comment[] | null>(null);
-    const [open, setOpen] = useState(false);
+    const [open, setOpen] = useState(!!videoId);
     const [text, setText] = useState('');
     const [busy, setBusy] = useState(false);
-    const base = `/courses/${courseId}/stream/${itemId}/comments`;
+    const [loadError, setLoadError] = useState('');
+    const [retry, setRetry] = useState(0);
+    const base = videoId ? `/videos/${videoId}/comments` : `/courses/${courseId}/stream/${itemId}/comments`;
+    const hasComments = comments !== null;
 
-    const toggle = async () => {
-        setOpen((o) => !o);
-        if (comments === null) {
-            try {
-                setComments(await api.get<Comment[]>(base));
-            } catch (e) {
-                showToast(e instanceof Error ? e.message : 'Failed to load comments', 'error');
-            }
-        }
-    };
+    useEffect(() => {
+        if (!open || hasComments) return;
+        let active = true;
+        api.get<Comment[]>(base).then((rows) => { if (active) { setComments(rows); setLoadError(''); } })
+            .catch(() => { if (active) setLoadError('Could not load comments.'); });
+        return () => { active = false; };
+    }, [base, hasComments, open, retry]);
 
     const send = async () => {
         if (!text.trim()) return;
@@ -65,26 +64,31 @@ export default function StreamComments({ courseId, itemId, canModerate }: Props)
 
     return (
         <div style={{ width: '100%' }}>
-            <button className="btn btn-ghost btn-sm" onClick={toggle}>
+            {!videoId && <button type="button" className="btn btn-ghost btn-sm" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
                 <MessageSquare size={14} /> {open ? 'Hide class comments' : `Class comments${comments ? ` (${comments.length})` : ''}`}
-            </button>
+            </button>}
             {open && (
                 <div style={{ marginTop: '0.75rem', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                    {(comments ?? []).map((c) => (
-                        <div key={c.id} style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', fontSize: '0.875rem' }}>
-                            <div>
-                                <strong>{c.author}</strong>{' '}
-                                <span style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>{new Date(c.createdAt).toLocaleString()}</span>
-                                <div>{c.body}</div>
+                    {loadError ? <div><p role="alert">{loadError}</p><button type="button" className="btn btn-outline" onClick={() => { setLoadError(''); setRetry((count) => count + 1); }}>Try again</button></div>
+                        : !comments ? <p role="status">Loading comments…</p> : videoId && !comments.length && <p>No comments yet.</p>}
+                    {(comments ?? []).map((c) => {
+                        const timestamp = formatStreamTimestamp(c.createdAt);
+                        return (
+                            <div key={c.id} style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', fontSize: '0.875rem' }}>
+                                <div>
+                                    <strong>{c.author}</strong>{' '}
+                                    {timestamp && <time dateTime={timestamp.dateTime} style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>{timestamp.label}</time>}
+                                    <div>{c.body}</div>
+                                </div>
+                                {(canModerate || c.userId === userId) && (
+                                    <button className="btn-icon" aria-label="Delete comment" onClick={() => remove(c.id)}><Trash2 size={14} /></button>
+                                )}
                             </div>
-                            {(canModerate || c.userId === userId) && (
-                                <button className="btn-icon" aria-label="Delete comment" onClick={() => remove(c.id)}><Trash2 size={14} /></button>
-                            )}
-                        </div>
-                    ))}
-                    <form style={{ display: 'flex', gap: '0.5rem' }} onSubmit={(e) => { e.preventDefault(); void send(); }}>
-                        <input className="input" placeholder="Add class comment…" value={text} maxLength={2000} onChange={(e) => setText(e.target.value)} />
-                        <button className="btn btn-primary btn-sm" type="submit" disabled={busy || !text.trim()}>Post</button>
+                        );
+                    })}
+                    <form style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }} onSubmit={(e) => { e.preventDefault(); void send(); }}>
+                        <input className="input" style={{ flex: '1 1 12rem', minWidth: 0 }} aria-label={videoId ? 'Video discussion comment' : 'Class comment'} placeholder="Add class comment…" value={text} maxLength={2000} onChange={(e) => setText(e.target.value)} />
+                        <button className="btn btn-primary btn-sm" type="submit" disabled={busy || !text.trim() || !hasComments}>Post</button>
                     </form>
                 </div>
             )}

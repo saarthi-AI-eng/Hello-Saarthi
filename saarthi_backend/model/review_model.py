@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from saarthi_backend.model.context_model import Base
@@ -14,6 +14,7 @@ class AnswerReview(Base):
     the course so retrieval uses it for the next student who asks."""
 
     __tablename__ = "saarthi_answer_reviews"
+    __table_args__ = (Index("ix_saarthi_answer_reviews_chat_message", "chat_message_id", unique=True),)
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     course_id: Mapped[int] = mapped_column(ForeignKey("saarthi_courses.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -26,6 +27,9 @@ class AnswerReview(Base):
     source: Mapped[str] = mapped_column(String(24), nullable=False, default="low_confidence")  # low_confidence | thumbs_down
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="open", index=True)  # open | corrected | dismissed
     occurrences: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    chat_message_id: Mapped[int | None] = mapped_column(ForeignKey("saarthi_chat_messages.id", ondelete="SET NULL"))
+    student_concern: Mapped[str | None] = mapped_column(Text)
+    source_reference: Mapped[str | None] = mapped_column(Text)
     correction: Mapped[str | None] = mapped_column(Text, nullable=True)
     corrected_by: Mapped[int | None] = mapped_column(ForeignKey("saarthi_users.id", ondelete="SET NULL"), nullable=True)
     corrected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

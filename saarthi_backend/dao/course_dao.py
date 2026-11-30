@@ -527,9 +527,11 @@ class StreamItemDAO:
         author: str,
         type: str = "announcement",
         title: str | None = None,
+        resource_id: int | None = None,
     ) -> StreamItem:
         s = StreamItem(
             course_id=course_id,
+            resource_id=resource_id,
             type=type,
             title=title,
             description=description,
@@ -577,48 +579,28 @@ def _course_filter(term: str):
 
 
 async def search(
-    db: AsyncSession,
-    q: str,
-    limit_per_type: int = 20,
-    offset_per_type: int = 0,
+    db: AsyncSession, q: str, limit_per_type: int = 20, offset_per_type: int = 0,
+    *, allowed_courses: set[int] | None = None,
 ) -> tuple[list[Course], list[Material], list[Video], int, int, int]:
-    """Search courses, materials, videos. Returns (courses, materials, videos, total_courses, total_materials, total_videos)."""
     term = f"%{q.strip()}%" if q else "%"
-    tc = await db.execute(select(func.count()).select_from(Course).where(_course_filter(term)))
-    tm = await db.execute(select(func.count()).select_from(Material).where(Material.title.ilike(term)))
-    tv = await db.execute(select(func.count()).select_from(Video).where(Video.title.ilike(term)))
-    total_courses = tc.scalar() or 0
-    total_materials = tm.scalar() or 0
-    total_videos = tv.scalar() or 0
-    courses = await db.execute(
-        select(Course)
-        .where(_course_filter(term))
-        .order_by(Course.id)
-        .limit(limit_per_type)
-        .offset(offset_per_type)
-    )
-    materials = await db.execute(
-        select(Material)
-        .where(Material.title.ilike(term))
-        .order_by(Material.id)
-        .limit(limit_per_type)
-        .offset(offset_per_type)
-    )
-    videos = await db.execute(
-        select(Video)
-        .where(Video.title.ilike(term))
-        .order_by(Video.id)
-        .limit(limit_per_type)
-        .offset(offset_per_type)
-    )
-    return (
-        list(courses.scalars().all()),
-        list(materials.scalars().all()),
-        list(videos.scalars().all()),
-        total_courses,
-        total_materials,
-        total_videos,
-    )
+
+    async def page(statement, ordering):
+        total = await db.scalar(select(func.count()).select_from(statement.subquery())) or 0
+        rows = await db.scalars(statement.order_by(ordering).limit(limit_per_type).offset(offset_per_type))
+        return list(rows), total
+
+    courses = select(Course).where(_course_filter(term))
+    materials = select(Material).where(Material.title.ilike(term))
+    videos = select(Video).where(Video.title.ilike(term))
+    if allowed_courses is not None:
+        courses = courses.where(Course.id.in_(allowed_courses))
+        materials = materials.where(Material.course_id.in_(allowed_courses))
+        videos = videos.where(Video.course_id.in_(allowed_courses))
+
+    course_rows, course_count = await page(courses, Course.id)
+    material_rows, material_count = await page(materials, Material.id)
+    video_rows, video_count = await page(videos, Video.id)
+    return course_rows, material_rows, video_rows, course_count, material_count, video_count
 
 
 # ----- Scoped course listing for students -----

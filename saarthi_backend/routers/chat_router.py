@@ -1,7 +1,7 @@
 """Chat routes: stateless message, conversation CRUD, SSE stream, study plan,
 socratic, concept graph, exam prediction, flashcards."""
 import logging
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -757,6 +757,7 @@ async def answer_feedback(
                 query_text = question.content
         if msg.rating == body.rating:
             return AnswerFeedbackResponse(recorded=True, cacheEvicted=0)
+        msg.first_rated_at = msg.first_rated_at or datetime.now(timezone.utc)
         msg.rating = body.rating
 
     names = _names(user)

@@ -13,10 +13,12 @@ interface AIReview {
   replyMode?: string | null;
   confidence?: string | null;
   reasons: string[];
-  source: 'low_confidence' | 'thumbs_down' | 'instructor';
+  source: 'low_confidence' | 'thumbs_down' | 'instructor' | 'student_request';
   status: 'open' | 'corrected' | 'dismissed';
   occurrences: number;
   correction?: string | null;
+  studentConcern?: string | null;
+  sourceReference?: string | null;
   createdAt: string;
 }
 
@@ -29,6 +31,7 @@ const FILTERS: { id: Filter; label: string }[] = [
 ];
 
 function sourceLabel(r: AIReview): string {
+  if (r.source === 'student_request') return 'Requested by student';
   if (r.source === 'instructor') return 'Instructor correction';
   if (r.source === 'thumbs_down') return 'Student rated it down';
   if (r.replyMode === 'not_covered') return 'Not in the course materials';
@@ -42,6 +45,7 @@ export default function AIReviewPanel({ courseId }: { courseId: string }) {
   const [items, setItems] = useState<AIReview[]>([]);
   const [counts, setCounts] = useState<{ open: number; corrected: number; dismissed: number }>({ open: 0, corrected: 0, dismissed: 0 });
   const [loading, setLoading] = useState(true);
+  const [sources, setSources] = useState<Record<string, string>>({});
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -73,8 +77,8 @@ export default function AIReviewPanel({ courseId }: { courseId: string }) {
     }
     setBusyId(r.id);
     try {
-      const res = await api.post<{ indexed: boolean }>(`/reviews/${r.id}/correct`, { correction: text });
-      toast.showToast(res.indexed ? 'Saved. Saarthi will use your answer from now on.' : 'Saved, but it could not be added to the course index yet (is the model server running?).', res.indexed ? undefined : 'error');
+      const res = await api.post<{ indexed: boolean }>(`/reviews/${r.id}/correct`, { correction: text, sourceReference: (sources[r.id] ?? r.sourceReference ?? '').trim() });
+      toast.showToast(res.indexed ? 'Correction saved and added to the course index.' : 'Correction saved. Adding it to the course index is unavailable.');
       await load();
     } catch (e) {
       toast.showToast(e instanceof Error ? e.message : 'Could not save', 'error');
@@ -100,8 +104,7 @@ export default function AIReviewPanel({ courseId }: { courseId: string }) {
       <div className="air-header">
         <h2><MessageSquareWarning size={18} /> AI answers to review</h2>
         <p>
-          Questions Saarthi could not answer from your materials, or that students rated down.
-          Write the correct answer once: it is added to this course and used for the next student who asks.
+          Review student requests and tutor answers flagged for your course.
         </p>
       </div>
 
@@ -134,6 +137,7 @@ export default function AIReviewPanel({ courseId }: { courseId: string }) {
             <span className="air-student">{r.studentName || 'Student'}</span>
           </div>
           <p className="air-question">{r.query}</p>
+          {r.studentConcern && <p><strong>Student concern:</strong> {r.studentConcern}</p>}
           {r.reasons.length > 0 && <p className="air-muted">Why flagged: {r.reasons.join('; ')}</p>}
           {r.answer && (
             <details className="air-answer">
@@ -149,13 +153,21 @@ export default function AIReviewPanel({ courseId }: { courseId: string }) {
           ) : null}
 
           {r.status !== 'dismissed' && (
+            <div>
             <textarea
+              aria-label="Instructor correction"
               className="input air-textarea"
               rows={3}
               placeholder="Write the correct answer, in your course's own notation…"
               value={drafts[r.id] ?? r.correction ?? ''}
               onChange={(e) => setDrafts((d) => ({ ...d, [r.id]: e.target.value }))}
             />
+            <label>
+              Source reference
+              <input className="input" maxLength={1000} value={sources[r.id] ?? r.sourceReference ?? ''}
+                onChange={(event) => setSources((previous) => ({ ...previous, [r.id]: event.target.value }))} />
+            </label>
+            </div>
           )}
           <div className="air-actions">
             {r.status !== 'dismissed' && (

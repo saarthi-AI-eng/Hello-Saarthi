@@ -233,6 +233,7 @@ def _material_to_response(m):
 
 def _stream_to_response(s):
     return StreamItemResponse(
+        resourceId=str(s.resource_id) if s.resource_id is not None else None,
         id=str(s.id),
         courseId=str(s.course_id),
         type=s.type,
@@ -246,13 +247,17 @@ def _stream_to_response(s):
 # ----- Search (no dedicated search_router; under course domain) -----
 @router.get("/search", response_model=SearchResponse)
 async def search(
+    user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
     pagination: Annotated[PaginationParams, Depends(get_pagination)],
     q: str = "",
 ):
     """Search courses, materials, videos. GET /api/courses/search?q=..."""
+    from saarthi_backend.service.access_scope import allowed_course_ids
+
     courses, materials, videos, total_courses, total_materials, total_videos = await course_service.search(
-        db, q, limit_per_type=pagination.limit, offset_per_type=pagination.offset
+        db, q, limit_per_type=pagination.limit, offset_per_type=pagination.offset,
+        allowed_courses=await allowed_course_ids(db, user),
     )
     return SearchResponse(
         limit=pagination.limit,
@@ -277,7 +282,9 @@ async def search(
             for m in materials
         ],
         videos=[
-            SearchItem(type="video", id=str(v.id), title=v.title, subtitle=f"{v.duration_seconds}s", link=f"/videos/{v.id}")
+            SearchItem(type="video", id=str(v.id), title=v.title, subtitle=f"{v.duration_seconds}s",
+                       courseId=str(v.course_id) if v.course_id else None,
+                       link=f"/courses/{v.course_id}/videos/{v.id}" if v.course_id else f"/videos/{v.id}")
             for v in videos
         ],
         totalCourses=total_courses,
@@ -761,6 +768,7 @@ async def create_assignment(
         description=a.title,
         author=user.full_name or "Instructor",
         type="assignment",
+        resource_id=a.id,
         title=f"{user.full_name or 'Instructor'} posted a new assignment:",
     )
     await db.commit()
@@ -995,10 +1003,14 @@ async def create_material(
         description=f"{m.title}___ATTACHMENTS___{attachment}",
         author=user.full_name or "Instructor",
         type="material",
+        resource_id=m.id,
         title=f"{user.full_name or 'Instructor'} posted a new material:",
     )
     course = await course_service.get_course(db, course_id)
-    await course_service.notify_course_students(db, course_id, "material", f"New material in {course.title}", m.title)
+    await course_service.notify_course_students(
+        db, course_id, "material", f"New material in {course.title}", m.title,
+        link=f"/courses/{course_id}?tab=classwork&material={m.id}",
+    )
     await db.commit()
 
     # Auto-index uploaded files so the AI can answer questions from them immediately.

@@ -3,12 +3,15 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from saarthi_backend.deps import get_current_user, get_db, get_pagination
-from saarthi_backend.model import User, Video
+from saarthi_backend.model import User, Video, VideoComment
 from saarthi_backend.schema.common_schemas import PaginatedResponse, PaginationParams
+from saarthi_backend.schema.course_schemas import StreamCommentCreate
 from saarthi_backend.schema.video_schemas import (
+    VideoCommentResponse,
     VideoCreate,
     VideoNoteCreate,
     VideoNoteResponse,
@@ -19,7 +22,7 @@ from saarthi_backend.schema.video_schemas import (
 )
 from saarthi_backend.service import course_service, video_service
 from saarthi_backend.service.access_scope import allowed_course_ids
-from saarthi_backend.utils.exceptions import ForbiddenError, NotFoundError
+from saarthi_backend.utils.exceptions import ForbiddenError, NotFoundError, ValidationError
 
 router = APIRouter(prefix="/videos", tags=["videos"])
 
@@ -159,9 +162,13 @@ async def create_video(
             description=v.title,
             author=user.full_name or "Instructor",
             type="video",
+            resource_id=v.id,
             title=f"{user.full_name or 'Instructor'} posted a new video lecture:",
         )
-        await course_service.notify_course_students(db, body.courseId, "video", "New video lecture", v.title)
+        await course_service.notify_course_students(
+            db, body.courseId, "video", "New video lecture", v.title,
+            link=f"/courses/{body.courseId}/videos/{v.id}",
+        )
     await db.commit()
     # Auto-fetch YouTube transcript in background — no admin action needed
     from saarthi_backend.service.indexing_service import auto_index_youtube_video
@@ -266,3 +273,51 @@ async def delete_note(
     if deleted:
         await db.commit()
     return None
+
+
+def _comment_response(comment: VideoComment) -> VideoCommentResponse:
+    return VideoCommentResponse(id=str(comment.id), userId=str(comment.user_id), author=comment.author,
+                                body=comment.body, createdAt=comment.created_at.isoformat())
+
+
+@router.get('/{video_id}/comments', response_model=list[VideoCommentResponse])
+async def video_comments(video_id: int, user: Annotated[User, Depends(get_current_user)], db: Annotated[AsyncSession, Depends(get_db)]):
+    video = await _require_video(db, user, video_id)
+    if video.course_id is None:
+        raise NotFoundError('Discussion is only available for course videos.')
+    comments = (await db.scalars(select(VideoComment).where(VideoComment.video_id == video_id)
+                                 .order_by(VideoComment.created_at, VideoComment.id))).all()
+    return [_comment_response(comment) for comment in comments]
+
+
+@router.post('/{video_id}/comments', response_model=VideoCommentResponse, status_code=201)
+async def post_video_comment(video_id: int, body: StreamCommentCreate, user: Annotated[User, Depends(get_current_user)],
+                             db: Annotated[AsyncSession, Depends(get_db)]):
+    video = await _require_video(db, user, video_id)
+    if video.course_id is None:
+        raise NotFoundError('Discussion is only available for course videos.')
+    message = body.body.strip()
+    if not message:
+        raise ValidationError('Write a comment before posting.')
+    comment = VideoComment(video_id=video_id, user_id=user.id, author=user.full_name, body=message)
+    db.add(comment)
+    await db.flush()
+    await db.refresh(comment)
+    response = _comment_response(comment)
+    await db.commit()
+    return response
+
+
+@router.delete('/{video_id}/comments/{comment_id}', status_code=204)
+async def remove_video_comment(video_id: int, comment_id: int, user: Annotated[User, Depends(get_current_user)],
+                               db: Annotated[AsyncSession, Depends(get_db)]):
+    video = await _require_video(db, user, video_id)
+    if video.course_id is None:
+        raise NotFoundError('Discussion is only available for course videos.')
+    comment = await db.get(VideoComment, comment_id)
+    if not comment or comment.video_id != video_id:
+        raise NotFoundError('Comment not found.')
+    if comment.user_id != user.id:
+        await _require_editor(db, user, video.course_id)
+    await db.delete(comment)
+    await db.commit()

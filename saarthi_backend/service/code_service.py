@@ -1,9 +1,4 @@
-"""Code execution service: every language now routes through
-saarthi_backend.service.sandbox.run_code(), so the Docker isolation
-guarantees (--network none, memory/pid caps) apply consistently instead of
-only to Python. Falls back to local subprocess execution when
-CODE_SANDBOX=local or the Docker daemon is unavailable.
-"""
+"""Execute code through the selected isolated runner and explain student errors."""
 import asyncio
 import json
 import logging
@@ -17,49 +12,10 @@ from saarthi_backend.schema.code_schemas import (
     CodeExplainRequest,
     CodeExplainResponse,
 )
-from saarthi_backend.service.sandbox import LANG_CONFIG, mode as sandbox_mode, run_code, runtimes
+from saarthi_backend.service.sandbox import LANG_CONFIG, run_code, runtimes
 
 logger = logging.getLogger(__name__)
 from src.utils.llm import async_openai, chat_model_name
-import os
-import subprocess
-import sys
-import tempfile
-from pathlib import Path
-
-
-def _run_with_api_python(code: str, stdin: str = "") -> dict:
-    """Last resort: the exact interpreter running FastAPI (conda ml_env)."""
-    exe = sys.executable
-    conda = os.environ.get("CONDA_PREFIX") or ""
-    for cand in (
-        exe,
-        str(Path(conda) / "python.exe") if conda else "",
-        r"E:\anaconda_conda\envs\ml_env\python.exe",
-    ):
-        if cand and Path(cand).is_file() and "windowsapps" not in cand.lower():
-            exe = cand
-            break
-    with tempfile.TemporaryDirectory() as tmp:
-        src = Path(tmp) / "main.py"
-        src.write_text(code, encoding="utf-8")
-        r = subprocess.run(
-            [exe, str(src)],
-            input=(stdin or "").encode(),
-            capture_output=True,
-            timeout=30,
-            cwd=tmp,
-            shell=False,
-        )
-        return {
-            "stdout": r.stdout.decode(errors="replace"),
-            "stderr": r.stderr.decode(errors="replace"),
-            "exit_code": r.returncode,
-            "sandbox": "api-python",
-            "language": "python",
-            "runtime": exe,
-        }
-
 
 # ── Execute ─────────────────────────────────────────────────────────────────
 async def execute_code(body: CodeExecuteRequest) -> CodeExecuteResponse:
@@ -77,13 +33,6 @@ async def execute_code(body: CodeExecuteRequest) -> CodeExecuteResponse:
     # run_code() shells out (or calls `docker run`) synchronously — keep it
     # off the event loop.
     boxed = await loop.run_in_executor(None, run_code, lang, body.code, body.stdin or "")
-    err = (boxed.get("stderr") or "")
-    # Windows-laptop workaround only. Never with the sandbox container: the student controls
-    # stderr and could print these words to get their code re-run inside the backend.
-    if sandbox_mode() == "local" and lang == "python" and (
-        "Microsoft Store" in err or "WindowsApps" in err or "execution aliases" in err
-    ):
-        boxed = await loop.run_in_executor(None, _run_with_api_python, body.code, body.stdin or "")
     elapsed = round((time.monotonic() - t0) * 1000, 1)
 
     runtime_label = f"{boxed.get('runtime') or lang} ({boxed.get('sandbox') or 'unknown'})"
@@ -98,7 +47,7 @@ async def execute_code(body: CodeExecuteRequest) -> CodeExecuteResponse:
 
     ai_explanation = None
     ai_suggestions: list[str] = []
-    if body.explainOnError and (result.exitCode != 0 or result.stderr):
+    if body.explainOnError and boxed.get("sandbox") != "unavailable" and (result.exitCode != 0 or result.stderr):
         explained = await explain_error(CodeExplainRequest(
             code=body.code, language=lang, stderr=result.stderr,
             exitCode=result.exitCode, courseContext=body.courseContext,

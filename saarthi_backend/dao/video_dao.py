@@ -92,6 +92,7 @@ class VideoProgressDAO:
         await db.execute(select(User.id).where(User.id == user_id).with_for_update())
         prog = await VideoProgressDAO.get(db, user_id, video_id)
         if prog:
+            completed = prog.completed or completed
             if prog.position_seconds == position_seconds and prog.completed == completed:
                 return prog
             prog.position_seconds = position_seconds

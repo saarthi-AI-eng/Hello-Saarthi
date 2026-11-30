@@ -20,6 +20,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Optional
+from uuid import uuid4
 
 from saarthi_backend.utils.logging import get_logger
 from src.retrieval.schema import chunk_metadata
@@ -56,14 +57,25 @@ def _lock_for(key: str) -> threading.Lock:
         return _locks[key]
 
 
-def _set_status(material_id: int, status: str, message: str = "", **extra) -> None:
+def _set_status(material_id: int, status: str, message: str = "", course_id: int | None = None, **extra) -> None:
     with _status_guard:
         _status[material_id] = {
             "status": status,
             "message": message,
             "updatedAt": time.time(),
+            "courseId": course_id,
             **extra,
         }
+        if course_id is not None:
+            destination = _KB_ROOT / str(course_id) / 'ingestion' / f'{material_id}.json'
+            temporary = destination.with_name(f".{destination.name}.{uuid4().hex}.tmp")
+            try:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                temporary.write_text(json.dumps(_status[material_id]), encoding='utf-8')
+                temporary.replace(destination)
+            except OSError:
+                logger.warning("Could not persist material indexing status", exc_info=True)
+                temporary.unlink(missing_ok=True)
 
 
 def _read_meta(index_path: Path) -> dict:
@@ -119,12 +131,33 @@ def _backfill_meta(index_path: Path) -> dict:
 
 
 def get_material_index_status(course_id: int, material_id: int) -> dict:
-    """Current indexing status for a material. Survives restarts via index_meta.json."""
+    """Current job status and, separately, the last saved index for the material."""
+    index_path = _KB_ROOT / str(course_id) / "vector_store"
+    has_index = all((index_path / name).is_file() for name in ("index.faiss", "index.pkl"))
+    previous = (_read_meta(index_path).get("materials") or {}).get(str(material_id)) if has_index else None
+
+    def result(job: dict) -> dict:
+        status = {k: v for k, v in job.items() if k not in ("updatedAt", "courseId")}
+        if status["status"] != "done" and previous:
+            status["previousIndex"] = {"indexedAt": previous.get("indexed_at"), "chunks": previous.get("chunks", 0)}
+        return status
+
     with _status_guard:
         live = _status.get(material_id)
-    if live:
-        return {k: v for k, v in live.items() if k != "updatedAt"}
-    meta = _backfill_meta(_KB_ROOT / str(course_id) / "vector_store")
+    if live and live.get('courseId') in (None, course_id):
+        return result(live)
+    journal = _KB_ROOT / str(course_id) / 'ingestion' / f'{material_id}.json'
+    if journal.exists():
+        try:
+            persisted = json.loads(journal.read_text(encoding='utf-8'))
+            if persisted['status'] in ('queued', 'running'):
+                return result({'status': 'error', 'message': 'Processing was interrupted. Retry indexing this resource.'})
+            if persisted['status'] != 'done' or has_index:
+                return result(persisted)
+            return {'status':'error', 'message':'The saved index is unavailable. Retry indexing this resource.'}
+        except (OSError, ValueError, KeyError):
+            return {'status':'error', 'message':'Processing status could not be restored. Retry indexing this resource.'}
+    meta = _backfill_meta(index_path) if has_index else {}
     entry = (meta.get("materials") or {}).get(str(material_id))
     if entry:
         return {"status": "done", "message": "Indexed", "chunks": entry.get("chunks", 0)}
@@ -308,13 +341,13 @@ def _index_document_sync(
     """Blocking: extract, chunk, embed, and upsert into course FAISS index."""
     file_path = Path(file_path)
     if not is_indexable(file_path):
-        _set_status(material_id, "unsupported", f"{file_path.suffix or 'This file type'} can't be indexed")
+        _set_status(material_id, "unsupported", f"{file_path.suffix or 'This file type'} can't be indexed", course_id=course_id)
         logger.info("Skipping indexing for unsupported type %s (material: %s)", file_path.suffix, material_title)
         return False
 
     lock = _lock_for(f"course:{course_id}")
     with lock:
-        _set_status(material_id, "running", "Reading the document…")
+        _set_status(material_id, "running", "Reading the document…", course_id=course_id)
         try:
             segments = _extract_segments(file_path)
             source_tag = material_title.lower().replace(" ", "_")
@@ -334,11 +367,11 @@ def _index_document_sync(
                     texts.append(chunk)
 
             if sum(len(t) for t in texts) < 50:
-                _set_status(material_id, "error", "No readable text found (scanned PDF?)")
+                _set_status(material_id, "error", "No readable text found (scanned PDF?)", course_id=course_id)
                 logger.info("No extractable text in %s, skipping indexing", file_path.name)
                 return False
 
-            _set_status(material_id, "running", f"Embedding {len(texts)} chunks…")
+            _set_status(material_id, "running", f"Embedding {len(texts)} chunks…", course_id=course_id)
             index_path = _KB_ROOT / str(course_id) / "vector_store"
             _upsert_index(index_path, texts, metadatas, drop_where=("material_id", material_id))
 
@@ -349,7 +382,7 @@ def _index_document_sync(
                 "indexed_at": time.time(),
             }
             _write_meta(index_path, meta)
-            _set_status(material_id, "done", "Indexed", chunks=len(texts))
+            _set_status(material_id, "done", "Indexed", chunks=len(texts), course_id=course_id)
             _invalidate_cached_answers(course_id=course_id)
             logger.info(
                 "Indexed %d chunks for material '%s' (course %d) into %s",
@@ -360,7 +393,7 @@ def _index_document_sync(
             msg = str(e)
             if "Connection" in type(e).__name__ or "connect" in msg.lower():
                 msg = "Embedding service unreachable (is Ollama / the API running?)"
-            _set_status(material_id, "error", f"Indexing failed: {msg[:200]}")
+            _set_status(material_id, "error", f"Indexing failed: {msg[:200]}", course_id=course_id)
             logger.error("FAISS indexing failed for material '%s': %s", material_title, e)
             return False
 
@@ -378,9 +411,9 @@ def index_material_background(
     """
     file_path = Path(file_path)
     if not is_indexable(file_path):
-        _set_status(material_id, "unsupported", f"{file_path.suffix or 'This file type'} can't be indexed")
+        _set_status(material_id, "unsupported", f"{file_path.suffix or 'This file type'} can't be indexed", course_id=course_id)
         return
-    _set_status(material_id, "queued", "Waiting to index…")
+    _set_status(material_id, "queued", "Waiting to index…", course_id=course_id)
 
     def _run():
         logger.info("Background indexing started for '%s' (course %d)", material_title, course_id)

@@ -2,7 +2,7 @@
 from .context_model import Base
 from .user_model import RefreshToken, User
 from .course_model import Course, Enrollment, Assignment, AssignmentSubmission, Material, StreamItem, StreamComment, ClassroomInvite, CourseModule, Bookmark
-from .video_model import Video, VideoProgress, VideoNote
+from .video_model import Video, VideoProgress, VideoNote, VideoComment
 from .quiz_model import Quiz, QuizQuestion, QuizAttempt, QuizPractice
 from .note_model import Note
 from .notification_model import Notification
@@ -13,6 +13,9 @@ from .review_model import AnswerReview
 from .qa_review_model import QAReviewAction
 from .activity_model import ActivityEvent
 from .flashcard_model import FlashcardRecord
+from .evaluation_model import EvaluationRun
+from .code_version_model import CodeVersion
+from .syllabus_model import CourseSyllabus, SyllabusActivity, SyllabusCheckoff, SyllabusUnit
 
 __all__ = [
     "Base",
@@ -31,6 +34,7 @@ __all__ = [
     "Video",
     "VideoProgress",
     "VideoNote",
+    "VideoComment",
     "Quiz",
     "QuizQuestion",
     "QuizAttempt",
@@ -47,4 +51,10 @@ __all__ = [
     "QAReviewAction",
     "ActivityEvent",
     "FlashcardRecord",
+    "EvaluationRun",
+    "CodeVersion",
+    "CourseSyllabus",
+    "SyllabusActivity",
+    "SyllabusCheckoff",
+    "SyllabusUnit",
 ]

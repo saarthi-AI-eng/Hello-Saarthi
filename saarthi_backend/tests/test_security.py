@@ -169,10 +169,24 @@ def test_student_code_does_not_see_server_secrets(env, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql://user:SECRET-PW@host/db")
     monkeypatch.setenv("ADMIN_SECRET_TOKEN", "SECRET-ADMIN")
     code = "import os\nprint('LEAK' if any('SECRET' in v for v in os.environ.values()) else 'CLEAN')"
-    r = env.client.post("/api/code/execute", json={"code": code, "language": "python"}, headers=env.h("s1@x.io"))
-    assert r.status_code == 200
-    out = r.json()["result"]["stdout"]
-    assert "CLEAN" in out and "SECRET" not in out
+    from http.server import ThreadingHTTPServer
+    from threading import Thread
+
+    from saarthi_backend.service import sandbox
+    from saarthi_backend.service.sandbox_server import Handler
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        monkeypatch.setattr(sandbox, "SANDBOX_URL", f"http://127.0.0.1:{server.server_address[1]}")
+        try:
+            r = env.client.post("/api/code/execute", json={"code": code, "language": "python"}, headers=env.h("s1@x.io"))
+            assert r.status_code == 200
+            out = r.json()["result"]["stdout"]
+            assert "CLEAN" in out and "SECRET" not in out
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 # ── rate limits (main app middleware) ───────────────────────────────────────

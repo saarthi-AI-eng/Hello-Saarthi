@@ -46,7 +46,7 @@ class VideoProgressResponse(BaseModel):
 
 
 class VideoProgressUpdate(BaseModel):
-    positionSeconds: int = 0
+    positionSeconds: int = Field(default=0, ge=0, le=2147483647)
     completed: bool = False
 
 
@@ -64,6 +64,14 @@ class VideoNoteResponse(BaseModel):
 class VideoNoteCreate(BaseModel):
     timeSeconds: int = Field(..., ge=0)
     text: str = Field(..., min_length=1)
+
+
+class VideoCommentResponse(BaseModel):
+    id: str
+    userId: str
+    author: str
+    body: str
+    createdAt: str
 
 
 class VideoTranscriptUpload(BaseModel):

@@ -515,3 +515,22 @@
 .chat-make-flashcards {
     margin-top: 0.5rem;
 }
+
+.chat-answer-review {
+    margin-top: 0.6rem;
+    overflow-wrap: anywhere;
+}
+
+.chat-answer-review p {
+    white-space: pre-wrap;
+}
+
+.chat-answer-review form {
+    display: grid;
+    gap: 0.5rem;
+    margin-top: 0.65rem;
+}
+
+.chat-answer-review form button {
+    justify-self: start;
+}

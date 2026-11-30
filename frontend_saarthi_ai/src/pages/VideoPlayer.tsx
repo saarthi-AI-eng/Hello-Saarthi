@@ -1,10 +1,12 @@
 import { useState, useRef, useEffect } from 'react';
-import { Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Play, Pause, RotateCcw, Volume2, Settings, Maximize, MessageCircle, FileText, CheckCircle2, ChevronRight, Clock, Plus } from 'lucide-react';
-import { api, type VideoResponse, type VideoNoteResponse } from '../lib/api';
+import { api, apiUrl, authFetch, getAllPages, getUploadFullUrl, type VideoResponse, type VideoNoteResponse } from '../lib/api';
 import { useResourceActivity } from '../lib/useResourceActivity';
 import { useAuthStore } from '../stores/auth.store';
 import VideoEmbed from '../components/VideoEmbed';
+import StreamComments from '../components/StreamComments';
+import { videoBack, videoPath } from '../lib/videoNavigation';
 import './VideoPlayer.css';
 
 interface Chapter {
@@ -30,6 +32,10 @@ function parseChapters(chaptersJson?: string | null): Chapter[] {
 
 export default function VideoPlayerPage() {
     const { id, courseId } = useParams<{ id: string; courseId: string }>();
+    return <VideoPlayer key={String(courseId) + '/' + String(id)} id={id} courseId={courseId} />;
+}
+
+function VideoPlayer({ id, courseId }: { id?: string; courseId?: string }) {
     const navigate = useNavigate();
     const [searchParams] = useSearchParams();
     const timestamp = searchParams.get('t');
@@ -38,9 +44,16 @@ export default function VideoPlayerPage() {
     const videoRef = useRef<HTMLVideoElement>(null);
     const embedPlaying = useRef(false);
     const savedCompletion = useRef<string | null>(null);
-    const isStudent = useAuthStore((state) => state.user?.role === 'student');
+    const watchPosition = useRef(0);
+    const hasPlayed = useRef(false);
+    const lastSaved = useRef(-1);
+    const [saveError, setSaveError] = useState(false);
+    const [noteError, setNoteError] = useState(false);
+    const [playlist, setPlaylist] = useState<{ course: string; items?: VideoResponse[]; error?: boolean }>();
+    const role = useAuthStore((state) => state.user?.role);
+    const isStudent = role === 'student';
 
-    const [result, setResult] = useState<{ id: string; video?: VideoResponse; error?: string } | null>(null);
+    const [result, setResult] = useState<{ id: string; video?: VideoResponse; resume?: number; error?: string } | null>(null);
     const [notes, setNotes] = useState<VideoNoteResponse[]>([]);
     const [newNote, setNewNote] = useState('');
     const [noteTimeSeconds, setNoteTimeSeconds] = useState(0);
@@ -55,11 +68,8 @@ export default function VideoPlayerPage() {
     const loading = Boolean(id && !current);
     const error = id ? current?.error : 'Invalid video';
     const parentCourse = courseId ?? video?.courseId;
-    const fromStream = searchParams.get('from') === 'stream';
-    const backPath = parentCourse
-        ? `/courses/${parentCourse}${fromStream ? '' : '?tab=classwork'}`
-        : isStudent ? '/courses' : '/videos';
-    const backLabel = parentCourse ? (fromStream ? 'Back to Stream' : 'Back to Classwork') : isStudent ? 'Back to My Courses' : 'Back to Library';
+    const back = videoBack(parentCourse, searchParams, !isStudent);
+    const resumeAt = startSeconds ?? current?.resume ?? 0;
     const isEmbed = Boolean(video?.embedUrl);
     const chapters: Chapter[] = video ? parseChapters(video.chaptersJson) : [];
     const duration = video?.durationSeconds ?? 0;
@@ -69,25 +79,54 @@ export default function VideoPlayerPage() {
         return Boolean(player && !player.paused && !player.ended && !player.seeking && player.readyState >= 3);
     });
 
-    const saveCompletion = (positionSeconds: number) => {
+    const saveProgress = (positionSeconds: number, completed = false) => {
         if (!isStudent || !id || video?.id !== id || savedCompletion.current === id) return;
-        savedCompletion.current = id;
-        void api.put(`/videos/${id}/progress`, { positionSeconds: Math.max(0, Math.floor(positionSeconds)), completed: true })
-            .catch(() => { if (savedCompletion.current === id) savedCompletion.current = null; });
+        const position = Math.floor(positionSeconds);
+        if (!Number.isSafeInteger(position) || position < 0 || (!completed && position === lastSaved.current)) return;
+        lastSaved.current = position;
+        if (completed) savedCompletion.current = id;
+        void authFetch(apiUrl(`/videos/${id}/progress`), {
+            method: 'PUT', keepalive: true, headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ positionSeconds: position, completed }),
+        }).then((response) => {
+            if (!response.ok) throw new Error('Could not save playback position.');
+            setSaveError(false);
+        }).catch(() => {
+            lastSaved.current = -1;
+            if (savedCompletion.current === id) savedCompletion.current = null;
+            setSaveError(true);
+        });
     };
 
     useEffect(() => {
         if (!id) return;
         let cancelled = false;
+        watchPosition.current = 0;
+        hasPlayed.current = false;
+        lastSaved.current = -1;
+        savedCompletion.current = null;
         api.get<VideoResponse>(`/videos/${id}`)
-            .then((video) => {
-                if (!cancelled) setResult({ id, video });
+            .then(async (video) => {
+                const progress = isStudent && (!courseId || video.courseId === courseId)
+                    ? await api.get<{ positionSeconds: number; completed: boolean }>(`/videos/${id}/progress`).catch(() => null)
+                    : null;
+                if (!cancelled) setResult({ id, video, resume: progress?.completed ? 0 : progress?.positionSeconds });
             })
             .catch((e) => {
                 if (!cancelled) setResult({ id, error: e instanceof Error ? e.message : 'Video not found' });
             });
         return () => { cancelled = true; };
-    }, [id]);
+    }, [id, isStudent, courseId]);
+
+    useEffect(() => {
+        const currentCourse = video?.courseId;
+        if (!currentCourse || (isStudent && !courseId)) return;
+        let active = true;
+        getAllPages<VideoResponse>('/videos', { course_id: currentCourse })
+            .then((items) => { if (active) setPlaylist({ course: currentCourse, items }); })
+            .catch(() => { if (active) setPlaylist({ course: currentCourse, error: true }); });
+        return () => { active = false; };
+    }, [courseId, isStudent, video?.courseId]);
 
     useEffect(() => {
         if (!id || !video) return;
@@ -107,7 +146,11 @@ export default function VideoPlayerPage() {
 
     const handleTimeUpdate = () => {
         if (videoRef.current) {
+            watchPosition.current = videoRef.current.currentTime;
             setCurrentTime(videoRef.current.currentTime);
+            if (hasPlayed.current && watchPosition.current >= Math.max(lastSaved.current, 0) + 10) {
+                saveProgress(watchPosition.current);
+            }
             setNoteTimeSeconds(Math.floor(videoRef.current.currentTime));
         }
     };
@@ -129,6 +172,7 @@ export default function VideoPlayerPage() {
     const addNote = async () => {
         if (!newNote.trim() || !id) return;
         const timeSeconds = isEmbed ? noteTimeSeconds : Math.floor(currentTime);
+        setNoteError(false);
         try {
             const created = await api.post<VideoNoteResponse>(`/videos/${id}/notes`, {
                 timeSeconds,
@@ -137,7 +181,7 @@ export default function VideoPlayerPage() {
             setNotes((prev) => [...prev, created].sort((a, b) => a.timeSeconds - b.timeSeconds));
             setNewNote('');
         } catch {
-            // ignore
+            setNoteError(true);
         }
     };
 
@@ -156,8 +200,8 @@ export default function VideoPlayerPage() {
             <div className="video-player-page">
                 <div className="video-error-state">
                     <p>{error || 'Video not found'}</p>
-                    <button type="button" className="btn btn-primary" onClick={() => navigate(backPath)}>
-                        ← {backLabel}
+                    <button type="button" className="btn btn-primary" onClick={() => navigate(back.to)}>
+                        ← {back.label}
                     </button>
                 </div>
             </div>
@@ -168,38 +212,50 @@ export default function VideoPlayerPage() {
         <div className="video-player-page">
             <div className="video-main-area">
                 <div className="video-header">
-                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => navigate(backPath)}>
-                        ← {backLabel}
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => { if (hasPlayed.current) saveProgress(watchPosition.current); navigate(back.to); }}>
+                        ← {back.label}
                     </button>
                     <h1>{video.title}</h1>
                 </div>
 
+                {saveError && <p role="status">Playback position could not be saved yet.</p>}
                 <div className="video-container">
                     {isEmbed ? (
                         <VideoEmbed
                             src={video.embedUrl!}
                             title={video.title}
-                            startSeconds={startSeconds}
-                            onPlayback={(active, completedAt) => {
+                            startSeconds={resumeAt || null}
+                            onPlayback={(active, completedAt, position) => {
                                 embedPlaying.current = active;
-                                if (completedAt !== undefined) saveCompletion(completedAt);
+                                if (active) hasPlayed.current = true;
+                                if (position !== undefined) {
+                                    watchPosition.current = position;
+                                    setNoteTimeSeconds(Math.floor(position));
+                                    if (hasPlayed.current && !active && completedAt === undefined) saveProgress(position);
+                                }
+                                if (completedAt !== undefined) saveProgress(completedAt, true);
                             }}
                         />
                     ) : (
                         <>
                             <video
-                                key={`${video.id}:${startSeconds ?? ''}`}
+                                key={`${video.id}:${resumeAt}`}
                                 ref={videoRef}
-                                src={video.url}
+                                src={video.url.startsWith('/uploads/') ? getUploadFullUrl(video.url) : video.url}
                                 className="video-element"
-                                onLoadedMetadata={() => { if (startSeconds !== null) seekTo(startSeconds); }}
+                                onLoadedMetadata={(event) => {
+                                    if (resumeAt > 0 && resumeAt < event.currentTarget.duration) seekTo(resumeAt);
+                                }}
                                 onTimeUpdate={handleTimeUpdate}
                                 onClick={togglePlay}
-                                onPlaying={() => setPlaying(true)}
-                                onPause={() => setPlaying(false)}
+                                onPlaying={() => { hasPlayed.current = true; setPlaying(true); }}
+                                onPause={(event) => {
+                                    setPlaying(false);
+                                    if (hasPlayed.current && !event.currentTarget.ended) saveProgress(event.currentTarget.currentTime);
+                                }}
                                 onEnded={(event) => {
                                     setPlaying(false);
-                                    saveCompletion(event.currentTarget.currentTime);
+                                    saveProgress(event.currentTarget.currentTime, true);
                                 }}
                             />
                             <div className="video-controls-overlay">
@@ -265,6 +321,7 @@ export default function VideoPlayerPage() {
                     <div className="tab-content">
                         {activeTab === 'notes' && (
                             <div className="notes-section">
+                                {noteError && <p role="alert">The note could not be saved. Try again.</p>}
                                 <div className="add-note-box">
                                     {isEmbed && (
                                         <input
@@ -273,6 +330,7 @@ export default function VideoPlayerPage() {
                                             value={noteTimeSeconds}
                                             onChange={(e) => setNoteTimeSeconds(parseInt(e.target.value, 10) || 0)}
                                             className="input input-sm"
+                                            aria-label="Note time in seconds"
                                             placeholder="Time (sec)"
                                             style={{ width: 80 }}
                                         />
@@ -280,6 +338,7 @@ export default function VideoPlayerPage() {
                                     <span className="timestamp-badge"><Clock size={12} /> {formatTime(isEmbed ? noteTimeSeconds : currentTime)}</span>
                                     <input
                                         type="text"
+                                        aria-label="Timestamped note"
                                         placeholder="Add a timestamped note..."
                                         value={newNote}
                                         onChange={(e) => setNewNote(e.target.value)}
@@ -301,9 +360,8 @@ export default function VideoPlayerPage() {
                             </div>
                         )}
                         {activeTab === 'discussion' && (
-                            <div className="discussion-placeholder">
-                                <p>Join the conversation with other students…</p>
-                            </div>
+                            video.courseId ? <StreamComments key={video.id} videoId={video.id}
+                                canModerate={role === 'teacher' || role === 'admin'} /> : <p>Discussion is available for course videos.</p>
                         )}
                     </div>
                 </div>
@@ -313,6 +371,14 @@ export default function VideoPlayerPage() {
                 <div className="sidebar-header">
                     <h3>Course Content</h3>
                 </div>
+                {video.courseId && <div className="chapters-list">
+                    {playlist?.course !== video.courseId ? <p role="status">Loading course videos…</p>
+                        : playlist.error ? <p role="alert">Course videos could not be loaded.</p>
+                        : playlist.items?.map((item) => <Link className="chapter-item" key={item.id}
+                            aria-current={item.id === video.id ? 'page' : undefined}
+                            onClick={() => { if (hasPlayed.current) saveProgress(watchPosition.current); }}
+                            to={videoPath(video.courseId, item.id)}>{item.title}</Link>)}
+                </div>}
                 <div className="chapters-list">
                     {chapters.length > 0 ? (
                         chapters.map((chap, i) => {

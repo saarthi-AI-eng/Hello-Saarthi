@@ -113,6 +113,8 @@ class StreamItem(Base):
 
     __tablename__ = "saarthi_stream_items"
 
+    resource_id: Mapped[int | None] = mapped_column(Integer)
+
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     course_id: Mapped[int] = mapped_column(ForeignKey("saarthi_courses.id", ondelete="CASCADE"), nullable=False, index=True)
     type: Mapped[str] = mapped_column(String(32), nullable=False, default="announcement")

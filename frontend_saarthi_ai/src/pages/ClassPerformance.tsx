@@ -35,6 +35,7 @@ const STATUS_LABEL: Record<StudentRow['status'], string> = { at_risk: 'At risk',
 export default function ClassPerformance() {
     const [courseId, setCourseId] = useState('');
     const [threshold, setThreshold] = useState(50);
+    const [days, setDays] = useState<7 | 30>(30);
     const [data, setData] = useState<ClassPerformanceResponse | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [exporting, setExporting] = useState(false);
@@ -42,7 +43,7 @@ export default function ClassPerformance() {
     useEffect(() => {
         let cancelled = false;
         const t = setTimeout(() => {
-            api.get<ClassPerformanceResponse>('/progress/class', { ...(courseId ? { courseId } : {}), threshold })
+            api.get<ClassPerformanceResponse>('/progress/class', { ...(courseId ? { courseId } : {}), threshold, days })
                 .then((d) => {
                     if (cancelled) return;
                     setData(d);
@@ -52,14 +53,14 @@ export default function ClassPerformance() {
                 .catch((e) => { if (!cancelled) setError(e instanceof Error ? e.message : 'Failed to load class performance'); });
         }, 250);
         return () => { cancelled = true; clearTimeout(t); };
-    }, [courseId, threshold]);
+    }, [courseId, threshold, days]);
 
     const exportCsv = async () => {
         const perf = data?.performance;
         if (!perf) return;
         setExporting(true);
         try {
-            const res = await authFetch(apiUrl(`/progress/class/export?courseId=${perf.course.id}&threshold=${threshold}`));
+            const res = await authFetch(apiUrl(`/progress/class/export?courseId=${perf.course.id}&threshold=${threshold}&days=${days}`));
             if (!res.ok) throw new Error(`Export failed (${res.status})`);
             const url = URL.createObjectURL(await res.blob());
             const a = document.createElement('a');
@@ -96,6 +97,13 @@ export default function ClassPerformance() {
                         Course
                         <select className="input" value={perf.course.id} onChange={(e) => setCourseId(e.target.value)}>
                             {data.courses.map((c) => <option key={c.id} value={c.id}>{c.title} ({c.code})</option>)}
+                        </select>
+                    </label>
+                    <label>
+                        Reporting period
+                        <select className="input" value={days} onChange={(event) => setDays(event.target.value === '7' ? 7 : 30)}>
+                            <option value={7}>Last 7 days</option>
+                            <option value={30}>Last 30 days</option>
                         </select>
                     </label>
                     <label>

@@ -72,7 +72,7 @@ def _answers(attempt: QuizAttempt) -> list[dict]:
         return []
 
 
-async def _attempts_with_quizzes(db: AsyncSession, course_ids: list[int], user_id: int | None = None):
+async def _attempts_with_quizzes(db: AsyncSession, course_ids: list[int], user_id: int | None = None, *, since: datetime | None = None):
     """Submitted attempts (with their quiz) for the given courses, oldest first."""
     if not course_ids:
         return []
@@ -84,6 +84,8 @@ async def _attempts_with_quizzes(db: AsyncSession, course_ids: list[int], user_i
     )
     if user_id is not None:
         stmt = stmt.where(QuizAttempt.user_id == user_id)
+    if since is not None:
+        stmt = stmt.where(QuizAttempt.submitted_at >= since)
     return (await db.execute(stmt)).all()
 
 
@@ -544,12 +546,15 @@ async def course_readership(db: AsyncSession, course_id: int, student_ids: list[
     )
 
 
-async def class_performance(db: AsyncSession, course: Course, threshold: float) -> dict:
+async def class_performance(db: AsyncSession, course: Course, threshold: float, *, days: int | None = None) -> dict:
     students = (await db.execute(
         select(User).join(Enrollment, Enrollment.user_id == User.id).where(Enrollment.course_id == course.id)
         .order_by(User.full_name)
     )).scalars().all()
-    rows = await _attempts_with_quizzes(db, [course.id])
+    now = datetime.now(timezone.utc)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    since = midnight - timedelta(days=days - 1) if days is not None else None
+    rows = await _attempts_with_quizzes(db, [course.id], since=since)
     questions = await _questions(db, {q.id for _, q in rows})
     total_quizzes = len((await db.execute(select(Quiz.id).where(Quiz.course_id == course.id))).all())
 
@@ -596,6 +601,7 @@ async def class_performance(db: AsyncSession, course: Course, threshold: float) 
     return {
         "course": {"id": str(course.id), "title": course.title, "code": course.code},
         "threshold": threshold,
+        "days": days,
         "summary": {
             "students": len(students),
             "active": len(avgs),
@@ -615,12 +621,18 @@ async def class_performance(db: AsyncSession, course: Course, threshold: float) 
     }
 
 
+def _spreadsheet_text(value: str) -> str:
+    if value.lstrip().startswith(("=", "+", "-", "@")) or value.startswith(("\t", "\r", "\n")):
+        return "'" + value
+    return value
+
+
 def class_csv(perf: dict) -> str:
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["Name", "Email", "Quizzes taken", "Total quizzes", "Attempts", "Average %", "Best %", "Last active", "Status"])
     for s in perf["students"]:
-        w.writerow([s["name"], s["email"], s["quizzesTaken"], s["totalQuizzes"], s["attempts"],
+        w.writerow([_spreadsheet_text(s["name"]), _spreadsheet_text(s["email"]), s["quizzesTaken"], s["totalQuizzes"], s["attempts"],
                     "" if s["avgScore"] is None else s["avgScore"], "" if s["bestScore"] is None else s["bestScore"],
                     s["lastActive"] or "", s["status"].replace("_", " ")])
     return buf.getvalue()

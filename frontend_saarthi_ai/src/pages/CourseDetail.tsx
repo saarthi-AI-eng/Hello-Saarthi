@@ -12,6 +12,7 @@ import AuthImage from '../components/AuthImage';
 import QuizEditor from '../components/QuizEditor';
 import MaterialIndexBadge from '../components/MaterialIndexBadge';
 import CourseSyllabus from '../components/CourseSyllabus';
+import SyllabusCoverage from '../components/SyllabusCoverage';
 import ModulePrerequisites from '../components/ModulePrerequisites';
 import { formatDue, isClosed, isSafeAttachmentUrl, parseAssignmentAttachments, statusLabel, toDateTimeLocal, type AssignmentAttachment } from '../lib/assignmentStatus';
 import AssignmentAttachmentsField from '../components/AssignmentAttachmentsField';
@@ -28,6 +29,9 @@ import { useResourceActivity } from '../lib/useResourceActivity';
 import { streamChat } from '../lib/streamChat';
 import type { ChatAnswerMetadata, ConversationResponse } from '../lib/api';
 import { classworkTopic, formatClassworkDate, groupClasswork } from '../lib/classwork';
+import { CoursePractice } from './Quiz';
+import { formatStreamTimestamp } from '../lib/stream';
+import { coursePracticePath } from '../lib/coursePractice';
 import './CourseDetail.css';
 
 const MaterialPdf = lazy(() => import('../components/MaterialPdf'));
@@ -76,6 +80,7 @@ interface VideoLecture {
 
 interface StreamItem {
     id: string;
+    resourceId?: string | null;
     type: 'assignment' | 'material' | 'video' | 'quiz' | 'announcement';
     title: string;
     description: string;
@@ -96,6 +101,7 @@ const escapeHtml = (s: string) =>
 const tabs = [
     { id: 'stream', label: 'Stream' },
     { id: 'classwork', label: 'Classwork' },
+    { id: 'syllabus', label: 'Syllabus' },
     { id: 'people', label: 'People' },
 ];
 
@@ -205,13 +211,14 @@ function mapStreamItem(s: StreamItemResponse): StreamItem {
         try { comments = JSON.parse(parts[1]); } catch { /* ignore */ }
     }
 
-    const created = new Date(s.createdAt);
+    const created = formatStreamTimestamp(s.createdAt);
     return {
         id: s.id,
+        resourceId: s.resourceId,
         type: (s.type as StreamItem['type']) || 'announcement',
         title: s.title ?? '',
         description,
-        createdAt: Number.isNaN(created.getTime()) ? s.createdAt : created.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }),
+        createdAt: created?.label ?? '',
         author: s.author,
         comments,
         attachments,
@@ -232,7 +239,7 @@ export default function CourseDetailPage() {
     const [courseError, setCourseError] = useState<string | null>(null);
     const [searchParams, setSearchParams] = useSearchParams();
     const requestedTab = searchParams.get('tab');
-    const activeTab = requestedTab && ['classwork', 'people', 'review', 'queries'].includes(requestedTab)
+    const activeTab = requestedTab && ['classwork', 'practice', 'syllabus', 'people', 'review', 'queries'].includes(requestedTab)
         ? requestedTab : 'stream';
     function setActiveTab(tab: string) {
         const next = new URLSearchParams(searchParams);
@@ -903,26 +910,32 @@ export default function CourseDetailPage() {
             toast.showToast('Students take this quiz from Classwork or Exam Practice.');
             return;
         }
-        navigate(`/quiz?id=${quizId}&from=course`);
+        if (courseId) navigate(coursePracticePath(courseId, quizId));
     };
 
     /** Open what a post is about: the announcement itself, or the assignment / material / video it announces. */
+    const streamResource = <T extends { id: string; title: string }>(items: T[], post: StreamItem, explicitId = post.resourceId) => {
+        if (explicitId) return items.find(({ id }) => id === explicitId);
+        const matches = items.filter(({ title }) => title === post.description);
+        return matches.length === 1 ? matches[0] : undefined;
+    };
+
     const openStreamPost = (item: StreamItem) => {
         if (item.type === 'assignment') {
-            const a = assignments.find((x) => x.title === item.description);
+            const a = streamResource(assignments, item);
             if (a) { setOpenAssignmentId(a.id); return; }
         }
         if (item.type === 'material') {
-            const id = item.attachments?.find((att) => att.materialId)?.materialId;
-            const m = materials.find((x) => (id ? x.id === id : x.title === item.description));
+            const id = item.resourceId ?? item.attachments?.find((att) => att.materialId)?.materialId;
+            const m = streamResource(materials, item, id);
             if (m) { setViewingMaterial(m); return; }
         }
         if (item.type === 'video') {
-            const v = videos.find((x) => x.title === item.description);
+            const v = streamResource(videos, item);
             if (v) { navigate(`/courses/${courseId}/videos/${v.id}?from=stream`); return; }
         }
         if (item.type === 'quiz') {
-            const q = quizzes.find((x) => x.title === item.description);
+            const q = streamResource(quizzes, item);
             if (q) { openQuiz(q.id); return; }
         }
         // Announcements, and classwork that has since been deleted, open in the post view.
@@ -944,7 +957,7 @@ export default function CourseDetailPage() {
                 )}
             </div>
             <div className="cd-feed-meta">
-                <p className="cd-feed-author">{item.type === 'announcement' ? item.author : item.title}</p>
+                <p className="cd-feed-author">{item.type === 'announcement' ? item.author : <>{item.title} <span>{item.description}</span></>}</p>
                 <p className="cd-feed-date">{item.createdAt}</p>
             </div>
         </div>
@@ -997,7 +1010,7 @@ export default function CourseDetailPage() {
         { title: 'Assignments', items: grouped.assignments },
         { title: 'Materials', items: grouped.materials },
         { title: 'Videos', items: grouped.videos },
-        { title: 'Quizzes', items: quizzes.map((quiz) => ({ ...quiz, itemType: 'quiz' as const })) },
+        { title: 'Quizzes', items: isInstructor ? quizzes.map((quiz) => ({ ...quiz, itemType: 'quiz' as const })) : [] },
     ].map(({ title, items }) => ({
         title,
         items: items.filter((item) =>
@@ -1028,7 +1041,7 @@ export default function CourseDetailPage() {
                     <ArrowLeft size={20} />
                 </button>
                 <div className="cd-cr-tabs">
-                    {(isInstructor ? [...tabs, { id: 'review', label: 'AI review' }, { id: 'queries', label: 'Query log' }] : tabs).map((tab) => (
+                    {(isInstructor ? [...tabs, { id: 'review', label: 'AI review' }, { id: 'queries', label: 'Query log' }] : [...tabs.slice(0, 3), { id: 'practice', label: 'Practice' }, ...tabs.slice(3)]).map((tab) => (
                         <button key={tab.id} className={`cd-cr-tab ${activeTab === tab.id ? 'active' : ''}`} onClick={() => setActiveTab(tab.id)}>
                             {tab.label}
                         </button>
@@ -1138,10 +1151,10 @@ export default function CourseDetailPage() {
                                         {renderFeedHeader(item)}
                                         <div className="cd-feed-body">
                                             {item.type === 'announcement' && item.title && <h4>{item.title}</h4>}
-                                            <p className="cd-feed-text-clamp">{item.description}</p>
-                                            {renderAttachments(item)}
+                                            {item.type === 'announcement' && <p className="cd-feed-text-clamp">{item.description}</p>}
                                         </div>
                                     </div>
+                                    {item.type === 'announcement' && item.attachments?.length ? renderAttachments(item) : null}
                                     <div className="cd-feed-footer">
                                         {courseId && <StreamComments courseId={courseId} itemId={item.id} canModerate={isInstructor} />}
                                     </div>
@@ -1182,7 +1195,7 @@ export default function CourseDetailPage() {
                     </div>
 
                     <div className="cd-cw-filters" role="group" aria-label="Show only">
-                        {CLASSWORK_FILTERS.map((f) => (
+                        {CLASSWORK_FILTERS.filter((f) => isInstructor || f.id !== 'quiz').map((f) => (
                             <button
                                 key={f.id}
                                 type="button"
@@ -1366,6 +1379,8 @@ export default function CourseDetailPage() {
             )}
 
             {/* ── People Tab ── */}
+            {activeTab === 'syllabus' && course?.id === courseId && courseId && <SyllabusCoverage key={courseId} courseId={courseId} canManage={isInstructor} />}
+            {activeTab === 'practice' && !isInstructor && courseId && <CoursePractice key={courseId} courseId={courseId} />}
             {activeTab === 'review' && isInstructor && courseId && <AIReviewPanel courseId={courseId} />}
             {activeTab === 'queries' && isInstructor && courseId && <CourseQueryLog key={courseId} courseId={courseId} />}
 

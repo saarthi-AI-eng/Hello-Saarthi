@@ -7,6 +7,7 @@ interface IndexStatus {
     status: IndexState;
     message?: string;
     chunks?: number;
+    previousIndex?: { indexedAt: number | null; chunks: number };
 }
 
 const LABEL: Record<IndexState, string> = {
@@ -53,6 +54,7 @@ export default function MaterialIndexBadge({ courseId, materialId }: { courseId:
         <span className={`cd-index-badge cd-index-${st.status}`} title={st.message || undefined} role="status">
             {busy && <Loader2 size={12} className="animate-spin" />}
             {LABEL[st.status] ?? st.status}
+            {st.previousIndex && <span> · Previous version searchable</span>}
             {st.status === 'done' && st.chunks ? ` · ${st.chunks} chunks` : ''}
             {(st.status === 'error' || st.status === 'none') && (
                 <button type="button" className="cd-index-retry" onClick={reindex} title="Index this file so the AI can answer from it">

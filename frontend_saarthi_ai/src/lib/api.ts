@@ -267,6 +267,7 @@ export interface MaterialResponse {
 
 export interface StreamItemResponse {
   id: string;
+  resourceId?: string | null;
   courseId: string;
   type: string;
   title?: string;

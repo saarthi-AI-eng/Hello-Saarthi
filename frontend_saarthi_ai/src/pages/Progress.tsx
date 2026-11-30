@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
     Award, BarChart3, BookOpen, Calendar, CheckCircle2, Code2, Download, Flame, Lightbulb, Lock, Target,
     TerminalSquare, TrendingUp, TriangleAlert, Trophy, Users,
@@ -7,6 +7,7 @@ import {
 import './Progress.css';
 import { api } from '../lib/api';
 import { formatStudyTime } from '../lib/utils';
+import { coursePracticePath } from '../lib/coursePractice';
 import { resourceLink } from '../lib/resourceLinks';
 import { useAuthStore } from '../stores/auth.store';
 import TeacherAnalytics from './TeacherAnalytics';
@@ -63,7 +64,14 @@ export default function ProgressPage() {
 function StudentProgress() {
     const [data, setData] = useState<StudentAnalytics | null>(null);
     const [error, setError] = useState<string | null>(null);
-    const [range, setRange] = useState<7 | 30>(7);
+    const [reportParams, setReportParams] = useSearchParams();
+    const range = reportParams.get('days') === '30' ? 30 : 7;
+
+    function setRange(days: number) {
+        const next = new URLSearchParams(reportParams);
+        next.set('days', String(days));
+        setReportParams(next, { replace: true });
+    }
 
     useEffect(() => {
         api.get<StudentAnalytics>('/progress/me')
@@ -115,7 +123,7 @@ function StudentProgress() {
                     </div>
                     <Link
                         className="btn btn-primary btn-sm"
-                        to={nextResource.type === 'quiz' ? '/quiz' : resourceLink({
+                        to={nextResource.type === 'quiz' ? coursePracticePath(nextResource.courseId, nextResource.id ?? undefined) : resourceLink({
                             courseId: nextResource.courseId, materialId: nextResource.id,
                         }) ?? `/courses/${nextResource.courseId}?tab=classwork`}
                     >
@@ -137,6 +145,16 @@ function StudentProgress() {
                 <div className="progress-section animate-fade-in delay-200">
                     <div className="progress-section-head">
                         <h3><BarChart3 size={18} /> Quiz Score Trend</h3>
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => {
+                            const rows = trend.map(({ date, attempts, avgScore }) => [date, attempts, avgScore ?? ''].join(','));
+                            const file = new Blob([['Date,Attempts,Average score (%)', ...rows].join('\n')], { type: 'text/csv' });
+                            const url = URL.createObjectURL(file);
+                            const link = document.createElement('a');
+                            link.href = url;
+                            link.download = `quiz-trend-${range}-days.csv`;
+                            link.click();
+                            URL.revokeObjectURL(url);
+                        }}><Download size={14} /> Export trend CSV</button>
                         <div className="progress-toggle" role="group" aria-label="Trend range">
                             {([7, 30] as const).map((r) => (
                                 <button key={r} type="button" className={range === r ? 'active' : ''} onClick={() => setRange(r)}>

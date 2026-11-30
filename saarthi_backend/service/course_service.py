@@ -159,20 +159,19 @@ async def create_assignment(
             type="assignment",
             title="New assignment",
             body=f"{a.title} (due {a.due_date})",
-            # The frontend has no per-assignment route; the course page lists its assignments.
-            link=f"/courses/{course_id}",
+            link=f"/courses/{course_id}/assignments/{a.id}",
         )
     return a
 
 
 async def notify_course_students(
-    db: AsyncSession, course_id: int, type: str, title: str, body: str
+    db: AsyncSession, course_id: int, type: str, title: str, body: str, *, link: str | None = None
 ) -> None:
     """Notify every enrolled student about something new in the course."""
     enrollments = await EnrollmentDAO.list_by_course(db, course_id, limit=10_000, offset=0)
     for e in enrollments:
         await NotificationDAO.create(
-            db, user_id=e.user_id, type=type, title=title, body=body, link=f"/courses/{course_id}"
+            db, user_id=e.user_id, type=type, title=title, body=body, link=link or f"/courses/{course_id}"
         )
 
 
@@ -291,9 +290,10 @@ async def create_stream_item(
     author: str,
     type: str = "announcement",
     title: str | None = None,
+    resource_id: int | None = None,
 ) -> StreamItem:
     return await StreamItemDAO.create(
-        db, course_id=course_id, description=description, author=author, type=type, title=title
+        db, course_id=course_id, description=description, author=author, type=type, title=title, resource_id=resource_id
     )
 
 
@@ -317,9 +317,10 @@ async def search(
     q: str,
     limit_per_type: int = 20,
     offset_per_type: int = 0,
+    *, allowed_courses: set[int] | None = None,
 ) -> tuple[list, list, list, int, int, int]:
     """Search courses, materials, videos. Returns (courses, materials, videos, total_courses, total_materials, total_videos)."""
-    return await course_dao_search(db, q, limit_per_type, offset_per_type)
+    return await course_dao_search(db, q, limit_per_type, offset_per_type, allowed_courses=allowed_courses)
 
 
 # ----- Scoped course listing -----

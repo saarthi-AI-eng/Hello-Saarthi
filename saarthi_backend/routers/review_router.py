@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from saarthi_backend.dao.review_dao import AnswerReviewDAO
 from saarthi_backend.deps import get_current_user, get_db, get_pagination
-from saarthi_backend.model import User
+from saarthi_backend.model import AnswerReview, User
 from saarthi_backend.schema.common_schemas import PaginatedResponse, PaginationParams
 from saarthi_backend.service import review_service
 from saarthi_backend.utils.logging import get_logger
@@ -32,12 +32,15 @@ class ReviewResponse(BaseModel):
     status: str
     occurrences: int
     correction: str | None = None
+    studentConcern: str | None = None
+    sourceReference: str | None = None
     createdAt: str
     correctedAt: str | None = None
 
 
 class CorrectionRequest(BaseModel):
     correction: str = Field(..., min_length=5, max_length=4000)
+    sourceReference: str = Field(default='', max_length=1000)
 
 
 class CorrectionResponse(BaseModel):
@@ -77,6 +80,44 @@ class QueryLogResponse(PaginatedResponse[QueryLogItem]):
 
 class QueryNoteRequest(BaseModel):
     note: str = Field(..., max_length=4000)
+
+
+class StudentReviewRequest(BaseModel):
+    messageId: int = Field(gt=0, le=2147483647)
+    concern: str = Field(min_length=1, max_length=2000)
+
+
+class StudentReviewStatus(BaseModel):
+    messageId: str
+    status: str
+    correction: str | None = None
+    sourceReference: str | None = None
+
+
+def _student_status(row: AnswerReview) -> StudentReviewStatus:
+    return StudentReviewStatus(
+        messageId=str(row.chat_message_id), status=row.status, correction=row.correction,
+        sourceReference=row.source_reference,
+    )
+
+
+@router.post("/requests", response_model=StudentReviewStatus, status_code=201)
+async def request_answer_review(
+    body: StudentReviewRequest, user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    review = await review_service.request_review(db, user, body.messageId, body.concern)
+    result = _student_status(review)
+    await db.commit()
+    return result
+
+
+@router.get("/requests", response_model=list[StudentReviewStatus])
+async def get_student_requests(
+    conversationId: int, user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    return [_student_status(row) for row in await review_service.student_reviews(db, user, conversationId)]
 
 
 @router.get("/queries", response_model=QueryLogResponse)
@@ -171,7 +212,7 @@ async def correct_review(
 ):
     """Save the instructor's answer; it is indexed into the course so the AI uses it next time."""
     review = await review_service.get_review_for_staff(db, user, review_id)
-    await review_service.correct_review(db, review, body.correction, user.id)
+    await review_service.correct_review(db, review, body.correction, user.id, body.sourceReference)
     await db.commit()
     indexed = await review_service.index_correction(review)
     return CorrectionResponse(review=ReviewResponse(**review_service.review_to_dict(review)), indexed=indexed)

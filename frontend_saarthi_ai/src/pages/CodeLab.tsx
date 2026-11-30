@@ -5,6 +5,7 @@ import { api, type CodeProblemResponse, type CodeSubmitResponse, type CodeSubmis
 import { useAuthStore } from '../stores/auth.store';
 import GraphOutput from '../components/GraphOutput';
 import CodeProblemEditor from '../components/CodeProblemEditor';
+import SolutionWorkspace from '../components/SolutionWorkspace';
 import CodeReferences from '../components/CodeReferences';
 import ConfirmModal from '../components/ConfirmModal';
 import { useToast } from '../components/Toast';
@@ -272,7 +273,27 @@ interface CodeExplainResponse {
 const DIFFICULTY_BADGE: Record<string, string> = { easy: 'badge-success', medium: 'badge-warning', hard: 'badge-error' };
 
 // ─── Component ───────────────────────────────────────────────────────────────
+function parsePlotData(output: string): { freq: number; mag: number }[] {
+    const match = output.match(/<plot-data>([\s\S]*?)<\/plot-data>/);
+    if (!match) return [];
+    try {
+        const raw: unknown = JSON.parse(match[1]);
+        if (!Array.isArray(raw)) return [];
+        return raw.flatMap((item: unknown) => {
+            if (!item || typeof item !== 'object') return [];
+            const point = item as Record<string, unknown>;
+            const freq = point.freq ?? point.x;
+            const mag = point.mag ?? point.y;
+            return typeof freq === 'number' && Number.isFinite(freq) && typeof mag === 'number' && Number.isFinite(mag)
+                ? [{ freq, mag }] : [];
+        });
+    } catch {
+        return [];
+    }
+}
+
 export default function CodeLabPage() {
+    const isStudent = useAuthStore((state) => state.user?.role === 'student');
     const isTeacher = useAuthStore((st) => st.user?.role === 'teacher' || st.user?.role === 'admin');
     const isAdmin = useAuthStore((st) => st.user?.role === 'admin');
     const toast = useToast();
@@ -384,40 +405,6 @@ export default function CodeLabPage() {
         return () => document.removeEventListener('mousedown', handler);
     }, []);
 
-    const generateGraphData = () => {
-        const data = [];
-        const cutoff = 1000;
-        const order = 4;
-        for (let f = 0; f <= 4000; f += 50) {
-            const mag = 1 / Math.sqrt(1 + Math.pow(f / cutoff, 2 * order));
-            const db = 20 * Math.log10(mag);
-            data.push({ freq: f, mag: db });
-        }
-        return data;
-    };
-
-    /**
-     * Parse dynamic plot data from console stdout.
-     * The code must print:  <plot-data>[{"freq":x,"mag":y}, ...]</plot-data>
-     * Also accepts {"x":x, "y":y} for generic x/y data.
-     * Returns null when no valid tag is found.
-     */
-    const parsePlotData = (stdout: string): { freq: number; mag: number }[] | null => {
-        const match = stdout.match(/<plot-data>([\/\S\s]*?)<\/plot-data>/);
-        if (!match) return null;
-        try {
-            const raw: any[] = JSON.parse(match[1].trim());
-            if (!Array.isArray(raw) || raw.length === 0) return null;
-            return raw.map((item) => ({
-                freq: Number(item.freq ?? item.x ?? 0),
-                mag: Number(item.mag ?? item.y ?? 0)
-            })).filter((pt) => isFinite(pt.freq) && isFinite(pt.mag));
-        } catch {
-            return null;
-        }
-    };
-
-    // ─── Real code execution via backend → Judge0 API ────────────────────────
     const runCode = useCallback(async () => {
         if (isRunning) return;
 
@@ -473,21 +460,17 @@ export default function CodeLabPage() {
             setOutput(out);
             if (!success) setFailedRun({ stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode });
 
-            if (success) {
-                // Prefer dynamic plot data embedded in stdout; fall back to hardcoded template
-                const rawOutput = result.stdout || '';
-                const dynamic = parsePlotData(rawOutput);
-                setGraphData(dynamic && dynamic.length > 0 ? dynamic : generateGraphData());
-                setShowGraph(true);
-            }
-        } catch (err: any) {
+            const points = success ? parsePlotData(result.stdout ?? '') : [];
+            setGraphData(points);
+            setShowGraph(points.length > 0);
+        } catch (err: unknown) {
             const elapsed = ((performance.now() - startTime) / 1000).toFixed(2);
             setExecutionTime(parseFloat(elapsed));
 
-            if (err.name === 'AbortError') {
+            if (err instanceof Error && err.name === 'AbortError') {
                 setOutput('⚠️ Execution cancelled by user.');
             } else {
-                setOutput(`❌ Failed to execute code:\n\n${err.message || 'Network error. Is the backend running?'}\n\nMake sure the backend server is running on port 8000.`);
+                setOutput(`❌ Failed to execute code:\n\n${err instanceof Error ? err.message : 'The code runner could not be reached.'}`);
             }
         } finally {
             setIsRunning(false);
@@ -542,6 +525,14 @@ export default function CodeLabPage() {
         <div className="codelab-page">
             {/* Problem Panel */}
             <div className="codelab-problem">
+                {isStudent && <details open={params.has('solution')} className="codelab-problem-header">
+                    <summary>Saved work and submissions</summary>
+                    <SolutionWorkspace code={code} language={language} onLoad={(version) => {
+                        setLanguage(version.data.language);
+                        setCode(version.data.code);
+                        clearRun();
+                    }} />
+                </details>}
                 <div className="codelab-problem-header">
                     <div className="codelab-problem-picker">
                         <label htmlFor="codelab-problem-select" className="text-xs text-gray-500">Problem</label>
@@ -617,18 +608,6 @@ export default function CodeLabPage() {
                                     ))}
                                 </>
                             )}
-
-                            <div className="codelab-buttons-stack">
-                                {problem.title.toLowerCase().includes('butterworth') && (
-                                    <button className="btn btn-outline btn-sm w-full gap-2" onClick={() => {
-                                        setGraphData(generateGraphData());
-                                        setShowGraph(true);
-                                        setActiveTab('graph');
-                                    }}>
-                                        <Activity size={14} /> Show Graph Template
-                                    </button>
-                                )}
-                            </div>
 
                             {problem.hints.length > 0 && (
                                 <details className="codelab-hint">
@@ -814,7 +793,7 @@ export default function CodeLabPage() {
                             </>
                         ) : (
                             showGraph ? (
-                                <GraphOutput data={graphData} cutoff={1000} />
+                                <GraphOutput data={graphData} />
                             ) : (
                                 <div className="graph-placeholder">
                                     <Activity size={48} className="text-gray-700 mb-4" />

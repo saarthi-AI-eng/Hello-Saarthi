@@ -1,0 +1,2 @@
+# Optional provider for CODE_SANDBOX=vercel.
+vercel-sandbox==0.10.0

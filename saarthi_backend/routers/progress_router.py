@@ -54,6 +54,7 @@ async def class_performance(
     db: Annotated[AsyncSession, Depends(get_db)],
     courseId: Optional[int] = Query(None),
     threshold: Optional[float] = Query(None, ge=0, le=100),
+    days: str | None = Query(None, pattern=r"^(7|30)$"),
 ):
     """Score histogram, at-risk students, topic accuracy and most-missed questions for one of the teacher's courses."""
     courses, course = await _teacher_course(db, user, courseId)
@@ -61,7 +62,7 @@ async def class_performance(
     if course is None:
         return {"courses": listing, "performance": None}
     t = threshold if threshold is not None else progress_service.at_risk_threshold()
-    performance = await progress_service.class_performance(db, course, t)
+    performance = await progress_service.class_performance(db, course, t, days=int(days) if days else None)
     performance["readership"] = await progress_service.course_readership(
         db, course.id, [int(student["id"]) for student in performance["students"]],
     )
@@ -74,13 +75,14 @@ async def export_class(
     db: Annotated[AsyncSession, Depends(get_db)],
     courseId: Optional[int] = Query(None),
     threshold: Optional[float] = Query(None, ge=0, le=100),
+    days: str | None = Query(None, pattern=r"^(7|30)$"),
 ):
     """Class report as CSV: one row per enrolled student."""
     _, course = await _teacher_course(db, user, courseId)
     if course is None:
         raise NotFoundError("Course not found.", details=None)
     t = threshold if threshold is not None else progress_service.at_risk_threshold()
-    perf = await progress_service.class_performance(db, course, t)
+    perf = await progress_service.class_performance(db, course, t, days=int(days) if days else None)
     name = "".join(ch if ch.isalnum() else "_" for ch in (course.code or course.title))
     return Response(
         content=progress_service.class_csv(perf),

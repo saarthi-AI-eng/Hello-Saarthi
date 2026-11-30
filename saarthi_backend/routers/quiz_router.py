@@ -208,10 +208,11 @@ async def create_quiz(
     author = user.full_name or "Instructor"
     await course_service.create_stream_item(
         db, course_id=body.courseId, description=quiz.title, author=author,
-        type="quiz", title=f"{author} posted a new quiz:",
+        type="quiz", resource_id=quiz.id, title=f"{author} posted a new quiz:",
     )
     await course_service.notify_course_students(
-        db, body.courseId, "quiz", "New quiz", f"{quiz.title} ({len(questions)} questions)"
+        db, body.courseId, "quiz", "New quiz", f"{quiz.title} ({len(questions)} questions)",
+        link=f"/courses/{body.courseId}?tab=practice&quiz={quiz.id}",
     )
     await db.commit()
     return QuizDetailResponse(

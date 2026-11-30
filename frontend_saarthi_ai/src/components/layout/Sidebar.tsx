@@ -35,6 +35,7 @@ const TEACHER_NAV_ITEMS: NavItem[] = [
     { path: '/courses', label: 'My Courses', icon: BookOpen },
     { path: '/videos', label: 'Video Library', icon: Eye },
     { path: '/code-lab', label: 'Coding Lab', icon: Code2 },
+    { path: '/coding-submissions', label: 'Coding submissions', icon: Code2 },
     { path: '/ask-notes', label: 'Ask the Notes', icon: BookOpenCheck },
 ];
 
@@ -175,6 +176,12 @@ export default function Sidebar() {
             {/* Navigation */}
             <nav className="sidebar-nav">
                 <div className="sidebar-nav-group">
+                    {role === 'admin' && <NavLink to="/product"
+                        className={({ isActive }) => "sidebar-link" + (isActive ? " active" : "")}
+                        aria-label="Platform analytics">
+                        <BarChart3 size={20} />
+                        {!collapsed && <span>Platform analytics</span>}
+                    </NavLink>}
                     {navItems.map((item, idx) => {
                         if (role === 'student' && item.path === '/videos') return null;
                         const Icon = ICON_MAP[item.path] || item.icon;

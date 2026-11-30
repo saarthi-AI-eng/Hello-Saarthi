@@ -1,20 +1,8 @@
-"""Code sandbox: Docker (no network, timeout, memory/pid caps) or local
-subprocess fallback — for EVERY supported language, not just Python.
+"""Dispatch Coding Lab requests to isolated runners.
 
-SANDBOX_URL=http://sandbox:8100 (production): the backend never runs code itself; it
-sends it to the separate sandbox container (sandbox_server.py), which has no secrets
-and no internet. Running student code in the backend process would let it read the
-backend's environment (database URL, API keys, JWT secret).
-
-CODE_SANDBOX=docker|local (default: docker if the daemon is reachable, else local)
-
-IMPORTANT: the default SANDBOX_IMAGE (python:3.12-slim) only has Python.
-To actually sandbox C++/Java/Go/Rust/Bash/R under Docker, build an image
-with all of: python3, node, g++, gcc, javac/java, rustc, go, bash, Rscript,
-and point SANDBOX_IMAGE at it. Until then, non-Python languages under
-CODE_SANDBOX=docker will fail *inside the container* with a clear
-"command not found" in stderr (safe, but not sandboxed-and-working) — set
-CODE_SANDBOX=local if you want them to actually run using host runtimes.
+The API uses the configured remote service, an isolated Docker container, or a
+managed Python sandbox. Local subprocess execution is reserved for the
+separate sandbox service, whose container supplies the security boundary.
 """
 from __future__ import annotations
 
@@ -101,13 +89,12 @@ def docker_available() -> bool:
 def mode() -> str:
     if SANDBOX_URL:
         return "remote"
-    # Default LOCAL. Docker is up for Postgres on the eval laptop; if we
-    # auto-pick docker, student Python runs in python:3.12-slim with no numpy
-    # and Windows volume mounts often fail. Opt in with CODE_SANDBOX=docker.
-    pref = (os.environ.get("CODE_SANDBOX") or "local").strip().lower()
-    if pref == "docker" and docker_available():
+    preference = (os.getenv("CODE_SANDBOX") or "").strip().lower()
+    if preference == "vercel":
+        return "vercel"
+    if preference == "docker" and docker_available():
         return "docker"
-    return "local"
+    return "unavailable"
 
 
 def runtime_missing(language: str) -> str | None:
@@ -152,11 +139,16 @@ def runtimes() -> list[dict]:
         except (OSError, KeyError, ValueError):
             logger.warning("Could not check the remote code runner runtimes", exc_info=True)
             return []
-    if mode() == "docker":
-        return [{"language": language, "runtime": f"{binary} (Docker)", "available": True}
-                for language, (binary, _, _) in LANG_CONFIG.items()]
-    return local_runtimes()
+    runner = mode()
+    if runner == "vercel":
+        from saarthi_backend.service import managed_sandbox
 
+        return [{"language": "python", "runtime": "Python (Vercel Sandbox)", "available": managed_sandbox.configured()}]
+    if runner == "docker":
+        # The default Docker image contains Python. Additional languages require
+        # a dedicated runner image or the separate sandbox service.
+        return [{"language": "python", "runtime": "Python (Docker)", "available": True}]
+    return []
 
 def _filename_for(language: str) -> str:
     ext = EXT.get(language, "txt")
@@ -177,17 +169,41 @@ def _unsupported(language: str) -> dict:
     }
 
 
+def _unavailable(language: str, message: str = "The isolated code runner is not available right now.") -> dict:
+    return {
+        "stdout": "", "stderr": message, "exit_code": 1,
+        "sandbox": "unavailable", "language": language, "runtime": language,
+    }
+
+
 def run_code(language: str, code: str, stdin: str = "", timeout: int = TIMEOUT) -> dict:
-    """Run code in any supported language: in the sandbox container when SANDBOX_URL is
-    set (production), otherwise on this machine (developer laptop).
-    Returns {stdout, stderr, exit_code, sandbox, language, runtime}.
-    """
+    """Run user code without a fallback to the API host."""
     if language not in LANG_CONFIG:
         return _unsupported(language)
-    if SANDBOX_URL:
+    timeout = max(1, min(timeout, TIMEOUT))
+    runner = mode()
+    if runner == "remote":
         return _remote(language, code, stdin, timeout)
-    return run_here(language, code, stdin, timeout)
+    if runner == "docker":
+        return _docker(language, code, stdin, timeout)
+    if runner != "vercel" or language != "python":
+        return _unavailable(language)
 
+    from saarthi_backend.service import managed_sandbox
+
+    if not managed_sandbox.configured():
+        return _unavailable(language)
+    try:
+        stdout, stderr, exit_code = managed_sandbox.run_python(code, stdin, timeout)
+    except managed_sandbox.SandboxBusy:
+        return _unavailable(language, "The managed Python runner is busy. Try again shortly.")
+    except Exception as error:
+        logger.warning("Managed Python runner failed: %s", type(error).__name__)
+        return _unavailable(language)
+    return {
+        "stdout": stdout, "stderr": stderr, "exit_code": exit_code,
+        "sandbox": "Vercel Sandbox", "language": language, "runtime": "Python",
+    }
 
 def _remote(language: str, code: str, stdin: str, timeout: int) -> dict:
     """POST the code to the sandbox container. Never falls back to running it here."""
@@ -205,27 +221,17 @@ def _remote(language: str, code: str, stdin: str, timeout: int) -> dict:
         with urllib.request.urlopen(req, timeout=2 * timeout + 15) as r:
             result = json.loads(r.read())
     except Exception as e:  # noqa: BLE001 - runner down, overloaded or restarting
-        logger.warning("Code sandbox unavailable at %s: %s", SANDBOX_URL, e)
-        return {
-            "stdout": "", "stderr": "The code runner is not available right now. Try again in a minute.",
-            "exit_code": 1, "sandbox": "remote", "language": language, "runtime": language,
-        }
+        logger.warning("Remote code runner failed: %s", type(e).__name__)
+        return _unavailable(language)
     result["sandbox"] = "remote"
     return result
 
 
 def run_here(language: str, code: str, stdin: str = "", timeout: int = TIMEOUT) -> dict:
-    """Run on this machine: inside the sandbox container, or on a developer laptop."""
+    """Run inside the separate sandbox service process."""
     if language not in LANG_CONFIG:
         return _unsupported(language)
-    # Windows Store aliases hijack python/python3. Always run student Python
-    # with the API's conda interpreter -- never docker python3, never PATH.
-    if language == "python":
-        return _local(language, code, stdin, timeout)
-    if mode() == "docker":
-        return _docker(language, code, stdin, timeout)
     return _local(language, code, stdin, timeout)
-
 
 def _run_shell(cmd: str | list[str], stdin: str, cwd: str, timeout: int) -> tuple[bool, str, str]:
     """Blocking local subprocess run — internal to _local()."""
@@ -332,6 +338,8 @@ def _docker(language: str, code: str, stdin: str, timeout: int) -> dict:
         cmd = [
             "docker", "run", "--rm", "-i",
             "--network", "none",
+            "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges",
             "--memory", MEMORY,
             "--cpus", CPUS,
             "--pids-limit", PIDS_LIMIT,
@@ -357,5 +365,5 @@ def _docker(language: str, code: str, stdin: str, timeout: int) -> dict:
                 "sandbox": "docker", "language": language, "runtime": binary,
             }
         except Exception as e:
-            logger.warning("Docker sandbox failed for %s (%s); falling back to local", language, e)
-            return _local(language, code, stdin, timeout)
+            logger.warning("Docker sandbox failed: %s", type(e).__name__)
+            return _unavailable(language)

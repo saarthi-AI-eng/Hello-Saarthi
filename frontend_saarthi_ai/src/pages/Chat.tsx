@@ -5,6 +5,7 @@ import { api, getAllPages, type ChatAnswerMetadata, type ChatMessageItemResponse
 import ConfirmModal from '../components/ConfirmModal';
 import EmptyState from '../components/EmptyState';
 import Pagination from '../components/Pagination';
+import StudentAnswerReview, { type StudentReview } from '../components/StudentAnswerReview';
 import AnswerSources from '../components/AnswerSources';
 import FlashcardsDialog, { type FlashcardSource } from '../components/FlashcardsDialog';
 import { renderAnswer } from '../lib/renderAnswer';
@@ -20,6 +21,7 @@ interface Message {
     content: string;
     timestamp: Date;
     rating?: 'up' | 'down' | null;
+    courseId?: number | null;
     topic?: string | null;
     replyToId?: number | null;
     answerMetadata?: ChatAnswerMetadata | null;
@@ -37,11 +39,14 @@ const suggestedTopics = [
 
 function messageFromApi(m: ChatMessageItemResponse): Message {
     return { id: m.id, role: m.role, content: m.content, timestamp: new Date(m.createdAt), rating: m.rating,
-        topic: m.topic, replyToId: m.replyToId, answerMetadata: m.answerMetadata };
+        courseId: m.courseId, topic: m.topic, replyToId: m.replyToId, answerMetadata: m.answerMetadata };
 }
 
 export default function ChatPage() {
     const [searchParams, setSearchParams] = useSearchParams();
+    const linkedConversation = searchParams.get('conversation');
+    const linkedAnswer = searchParams.get('answer');
+    const [reviews, setReviews] = useState<{ conversation: string; items: StudentReview[] }>();
     const linkedCourse = searchParams.get('course') ?? '';
     const linkedMaterial = searchParams.get('material') ?? '';
     const [conversations, setConversations] = useState<ConversationResponse[]>([]);
@@ -118,23 +123,64 @@ export default function ChatPage() {
         return () => { cancelled = true; };
     }, [courseId]);
 
+    const latestConversationLoad = useRef(0);
     const loadConversation = useCallback(async (id: string) => {
+        const request = ++latestConversationLoad.current;
         setEditingId(null);
         setCurrentId(id);
         setLoadingChat(true);
         setError(null);
         try {
             const res = await api.get<ConversationDetailResponse>(`/chat/conversations/${id}`);
+            if (request !== latestConversationLoad.current) return;
             setCourseId(res.courseId ? String(res.courseId) : '');
             setModuleId('');
             setMessages((res.messages || []).map(messageFromApi));
         } catch (e) {
+            if (request !== latestConversationLoad.current) return;
             setError(e instanceof Error ? e.message : 'Failed to load conversation');
             setMessages([]);
         } finally {
-            setLoadingChat(false);
+            if (request === latestConversationLoad.current) setLoadingChat(false);
         }
     }, []);
+
+    useEffect(() => {
+        if (!linkedConversation || !/^[1-9][0-9]{0,9}$/.test(linkedConversation)) return;
+        const timer = window.setTimeout(() => void loadConversation(linkedConversation), 0);
+        return () => window.clearTimeout(timer);
+    }, [linkedConversation, loadConversation]);
+
+    useEffect(() => {
+        if (!currentId) return;
+        let active = true;
+        api.get<StudentReview[]>('/reviews/requests', { conversationId: currentId })
+            .then((items) => { if (active) setReviews({ conversation: currentId, items }); })
+            .catch(() => { if (active) setReviews({ conversation: currentId, items: [] }); });
+        return () => { active = false; };
+    }, [currentId]);
+
+    useEffect(() => {
+        if (!loadingChat && linkedAnswer && currentId === linkedConversation) {
+            document.getElementById('chat-answer-' + linkedAnswer)?.scrollIntoView({ block: 'center' });
+        }
+    }, [linkedAnswer, linkedConversation, loadingChat, currentId, reviews]);
+
+    function openSavedConversation(id: string) {
+        if (linkedConversation === id) return;
+        setSearchParams({ conversation: id });
+    }
+
+    function clearSavedConversation() {
+        latestConversationLoad.current += 1;
+        setLoadingChat(false);
+        if (linkedConversation) {
+            const next = new URLSearchParams(searchParams);
+            next.delete('conversation');
+            next.delete('answer');
+            setSearchParams(next, { replace: true });
+        }
+    }
 
     const startRename = (e: React.MouseEvent, c: ConversationResponse) => {
         e.stopPropagation();
@@ -174,6 +220,7 @@ export default function ChatPage() {
             await api.delete(`/chat/conversations/${id}`);
             setConversations((prev) => prev.filter((c) => c.id !== id));
             if (currentId === id) {
+                clearSavedConversation();
                 setCurrentId(null);
                 setMessages([]);
             }
@@ -185,6 +232,7 @@ export default function ChatPage() {
     };
 
     const handleNewChat = () => {
+        clearSavedConversation();
         setError(null);
         setCurrentId(null);
         setMessages([]);
@@ -194,6 +242,7 @@ export default function ChatPage() {
 
     const changeCourse = (nextCourse: string) => {
         if (nextCourse === courseId) return;
+        clearSavedConversation();
         setCourseId(nextCourse);
         setModuleId('');
         setCurrentId(null);
@@ -204,6 +253,8 @@ export default function ChatPage() {
             const nextParams = new URLSearchParams(searchParams);
             nextParams.delete('course');
             nextParams.delete('material');
+            nextParams.delete('conversation');
+            nextParams.delete('answer');
             setSearchParams(nextParams, { replace: true });
         }
     };
@@ -342,7 +393,7 @@ export default function ChatPage() {
                                     </div>
                                 ) : (
                                     <button type="button" className="chat-history-item" disabled={sending || loadingChat}
-                                        onClick={() => void loadConversation(c.id)}>
+                                        onClick={() => openSavedConversation(c.id)}>
                                             <Sparkles size={14} className="chat-history-icon" />
                                             <span className="chat-history-title">{c.title || 'New Chat'}</span>
                                     </button>
@@ -379,7 +430,7 @@ export default function ChatPage() {
                     <>
                         <div className="chat-messages">
                             {displayMessages.map((msg) => (
-                                <div key={msg.id} className={`chat-msg ${msg.role}`}>
+                                <div key={msg.id} id={msg.role === "assistant" ? "chat-answer-" + msg.id : undefined} className={`chat-msg ${msg.role}`}>
                                     <div className={`chat-msg-avatar ${msg.role}`}>
                                         {msg.role === 'user' ? <User size={18} /> : <Bot size={18} />}
                                     </div>
@@ -447,6 +498,13 @@ export default function ChatPage() {
                                                 </button>
                                                 {msg.rating && <span>Thanks for the feedback</span>}
                                             </div>
+                                        )}
+                                        {msg.role === 'assistant' && isSaved(msg) && msg.courseId && currentId && (
+                                            <StudentAnswerReview messageId={msg.id}
+                                                review={reviews?.conversation === currentId ? reviews.items.find((item) => item.messageId === msg.id) : undefined}
+                                                onSaved={(saved) => setReviews((prior) => ({ conversation: currentId,
+                                                    items: [...(prior?.conversation === currentId ? prior.items.filter((item) => item.messageId !== saved.messageId) : []), saved],
+                                                }))} />
                                         )}
                                         {msg.role === 'assistant' && isSaved(msg) && msg.content.trim().length >= 10 && (
                                             <button type="button" className="btn btn-outline btn-sm chat-make-flashcards" aria-haspopup="dialog" onClick={() => openFlashcards(msg)}>

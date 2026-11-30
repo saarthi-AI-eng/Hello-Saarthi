@@ -34,6 +34,7 @@ class ChatMessage(Base):
     conversation_id: Mapped[int] = mapped_column(ForeignKey("saarthi_conversations.id", ondelete="CASCADE"), nullable=False, index=True)
     role: Mapped[str] = mapped_column(String(20), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    first_rated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     rating: Mapped[str | None] = mapped_column(String(8), nullable=True)  # "up" / "down" on an answer
     course_id: Mapped[int | None] = mapped_column(ForeignKey("saarthi_courses.id", ondelete="SET NULL"))
     topic: Mapped[str | None] = mapped_column(String(128))

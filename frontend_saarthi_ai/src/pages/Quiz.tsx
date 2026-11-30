@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { Clock, Flag, ChevronLeft, ChevronRight, CheckCircle2, XCircle, AlertCircle, GraduationCap, ListChecks } from 'lucide-react';
 import {
     api, getAllPages,
     type EnrollmentWithCourseResponse, type QuizAttemptResponse, type QuizDetailResponse, type QuizDifficulty, type QuizResponse,
 } from '../lib/api';
 import { usePageTitle } from '../lib/usePageTitle';
+import { coursePracticePath } from '../lib/coursePractice';
 import QuizReview from '../components/QuizReview';
 import './Quiz.css';
 
@@ -30,7 +31,11 @@ function formatClock(seconds: number): string {
 }
 
 /** List of quizzes from the student's courses. */
-function QuizList({ onStart, onReview }: { onStart: (id: string) => void; onReview: () => void }) {
+function QuizList({ courseId, onStart, onReview }: {
+    courseId?: string;
+    onStart: (quiz: QuizResponse) => void;
+    onReview: () => void;
+}) {
     const [quizzes, setQuizzes] = useState<QuizResponse[]>([]);
     const [courseNames, setCourseNames] = useState<Record<string, string>>({});
     const [loading, setLoading] = useState(true);
@@ -39,41 +44,51 @@ function QuizList({ onStart, onReview }: { onStart: (id: string) => void; onRevi
     useEffect(() => {
         let cancelled = false;
         Promise.all([
-            getAllPages<QuizResponse>('/quizzes'),
-            getAllPages<EnrollmentWithCourseResponse>('/courses/my/enrollments').catch(() => []),
+            getAllPages<QuizResponse>('/quizzes', { course_id: courseId }),
+            courseId ? Promise.resolve([]) : getAllPages<EnrollmentWithCourseResponse>('/courses/my/enrollments').catch(() => []),
         ])
             .then(([qs, enrollments]) => {
                 if (cancelled) return;
-                setQuizzes(qs);
+                setQuizzes(courseId ? qs.filter((quiz) => quiz.questionCount > 0) : qs);
                 setCourseNames(Object.fromEntries(enrollments.map((e) => [e.courseId, e.course.title])));
             })
             .catch((e) => { if (!cancelled) setError(e instanceof Error ? e.message : 'Could not load quizzes'); })
             .finally(() => { if (!cancelled) setLoading(false); });
         return () => { cancelled = true; };
-    }, []);
+    }, [courseId]);
+
+    const groups = new Map<string, QuizResponse[]>();
+    for (const quiz of quizzes) {
+        const key = quiz.courseId ?? '';
+        const group = groups.get(key);
+        if (group) group.push(quiz);
+        else groups.set(key, [quiz]);
+    }
 
     return (
         <div className="quiz-list-page">
             <div className="quiz-list-header">
-                <h1><GraduationCap size={22} /> Exam Practice</h1>
+                {courseId ? <h2><GraduationCap size={22} /> Course practice</h2> : <h1><GraduationCap size={22} /> Exam Practice</h1>}
                 <p>Quizzes from your courses. Your answers are checked when you submit, with an explanation for each question.</p>
                 <button type="button" className="btn btn-outline btn-sm quiz-review-link" onClick={onReview}>Review due questions</button>
             </div>
             {loading ? (
                 <p className="quiz-list-empty">Loading quizzes…</p>
             ) : error ? (
-                <p className="quiz-list-empty">{error}</p>
+                <p className="quiz-list-empty" role="alert">{error}</p>
             ) : quizzes.length === 0 ? (
                 <div className="quiz-list-empty">
                     <ListChecks size={32} />
-                    <p>No quizzes yet. Your teachers' quizzes will appear here.</p>
+                    <p>{courseId ? 'No quizzes published for this course yet.' : 'Your teachers’ quizzes will appear here.'}</p>
                 </div>
             ) : (
-                <div className="quiz-list-grid">
-                    {quizzes.map((q) => (
+                [...groups].map(([id, group]) => (
+                    <section key={id} aria-label={courseNames[id] || 'Course quizzes'}>
+                        {!courseId && <h2>{courseNames[id] || 'Other quizzes'}</h2>}
+                        <div className="quiz-list-grid">
+                            {group.map((q) => (
                         <div key={q.id} className="quiz-list-card">
                             <div className="quiz-list-card-top">
-                                {q.courseId && courseNames[q.courseId] && <span className="quiz-list-course">{courseNames[q.courseId]}</span>}
                                 {q.topic && <span className="badge badge-info">{q.topic}</span>}
                             </div>
                             <h3>{q.title}</h3>
@@ -85,20 +100,22 @@ function QuizList({ onStart, onReview }: { onStart: (id: string) => void; onRevi
                                 <span className="quiz-list-best">
                                     {q.attemptCount > 0 ? `Best ${Math.round(q.bestScore ?? 0)}% · ${q.attemptCount} attempt${q.attemptCount > 1 ? 's' : ''}` : 'Not attempted'}
                                 </span>
-                                <button className="btn btn-primary btn-sm" disabled={q.questionCount === 0} onClick={() => onStart(q.id)}>
+                                <button className="btn btn-primary btn-sm" disabled={q.questionCount === 0} onClick={() => onStart(q)}>
                                     {q.attemptCount > 0 ? 'Retake' : 'Start'}
                                 </button>
                             </div>
                         </div>
-                    ))}
-                </div>
+                            ))}
+                        </div>
+                    </section>
+                ))
             )}
         </div>
     );
 }
 
 /** One attempt: timer, answers, server-graded review. */
-function QuizAttempt({ quizId, onExit }: { quizId: string; onExit: () => void }) {
+function QuizAttempt({ quizId, courseId, onExit }: { quizId: string; courseId?: string; onExit: () => void }) {
     const [quiz, setQuiz] = useState<QuizDetailResponse | null>(null);
     const [attemptId, setAttemptId] = useState<string | null>(null);
     const [error, setError] = useState<string | null>(null);
@@ -120,6 +137,8 @@ function QuizAttempt({ quizId, onExit }: { quizId: string; onExit: () => void })
         (async () => {
             try {
                 const q = await api.get<QuizDetailResponse>(`/quizzes/${quizId}`);
+                if (cancelled) return;
+                if (courseId && q.courseId !== courseId) throw new Error('This quiz is unavailable in this course.');
                 const a = await api.post<QuizAttemptResponse>(`/quizzes/${quizId}/attempts`);
                 if (cancelled) return;
                 setQuiz(q);
@@ -133,7 +152,7 @@ function QuizAttempt({ quizId, onExit }: { quizId: string; onExit: () => void })
             }
         })();
         return () => { cancelled = true; };
-    }, [quizId, round]);
+    }, [quizId, round, courseId]);
 
     const submit = useCallback(async () => {
         if (!quiz || !attemptId || submittedRef.current) return;
@@ -329,6 +348,37 @@ function QuizAttempt({ quizId, onExit }: { quizId: string; onExit: () => void })
     );
 }
 
+export function CoursePractice({ courseId }: { courseId: string }) {
+    const [params] = useSearchParams();
+    const navigate = useNavigate();
+    const quizId = params.get('quiz');
+    if (quizId) {
+        return <QuizAttempt key={quizId} quizId={quizId} courseId={courseId} onExit={() => navigate(
+            params.get('from') === 'syllabus' ? `/courses/${courseId}?tab=syllabus` : coursePracticePath(courseId),
+        )} />;
+    }
+    return <QuizList courseId={courseId} onStart={(quiz) => navigate(coursePracticePath(courseId, quiz.id))}
+        onReview={() => navigate(`/quiz?review=1&course=${encodeURIComponent(courseId)}`)} />;
+}
+
+function LinkedQuiz({ id, onExit }: { id: string; onExit: () => void }) {
+    const [result, setResult] = useState<{ quiz?: QuizDetailResponse; error?: string }>();
+    useEffect(() => {
+        let active = true;
+        api.get<QuizDetailResponse>(`/quizzes/${id}`)
+            .then((quiz) => { if (active) setResult({ quiz }); })
+            .catch((error: unknown) => {
+                if (active) setResult({ error: error instanceof Error ? error.message : 'Could not open this quiz.' });
+            });
+        return () => { active = false; };
+    }, [id]);
+    if (result?.error) return <div className="quiz-list-page"><p role="alert">{result.error}</p>
+        <button className="btn btn-outline" onClick={onExit}>Back to Exam Practice</button></div>;
+    if (!result?.quiz) return <p role="status" className="quiz-list-empty">Opening quiz…</p>;
+    if (result.quiz.courseId) return <Navigate to={coursePracticePath(result.quiz.courseId, id)} replace />;
+    return <QuizAttempt quizId={id} onExit={onExit} />;
+}
+
 export default function QuizPage() {
     usePageTitle('Exam Practice');
     const [params, setParams] = useSearchParams();
@@ -338,10 +388,10 @@ export default function QuizPage() {
     if (params.get('review') === '1') {
         const course = params.get('course') ?? undefined;
         const topic = params.get('topic') ?? undefined;
-        return <QuizReview key={`${course}:${topic}`} courseId={course} topic={topic} onExit={() => setParams({})} />;
+        return <QuizReview key={`${course}:${topic}`} courseId={course} topic={topic} onExit={() =>
+            course ? navigate(coursePracticePath(course)) : setParams({})} />;
     }
-    if (quizId) {
-        return <QuizAttempt key={quizId} quizId={quizId} onExit={() => (params.get('from') ? navigate(-1) : setParams({}))} />;
-    }
-    return <QuizList onStart={(id) => setParams({ id })} onReview={() => setParams({ review: '1' })} />;
+    if (quizId) return <LinkedQuiz key={quizId} id={quizId} onExit={() => setParams({})} />;
+    return <QuizList onStart={(quiz) => quiz.courseId ? navigate(coursePracticePath(quiz.courseId, quiz.id)) : setParams({ id: quiz.id })}
+        onReview={() => setParams({ review: '1' })} />;
 }

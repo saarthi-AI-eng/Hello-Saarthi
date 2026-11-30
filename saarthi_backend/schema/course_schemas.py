@@ -177,6 +177,7 @@ class MaterialUpdate(BaseModel):
 
 # ----- Stream -----
 class StreamItemResponse(BaseModel):
+    resourceId: str | None = None
     id: str
     courseId: str
     type: str

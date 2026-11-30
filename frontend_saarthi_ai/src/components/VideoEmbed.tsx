@@ -42,7 +42,7 @@ export default function VideoEmbed({ src, title, startSeconds, onPlayback }: {
     src: string;
     title: string;
     startSeconds: number | null;
-    onPlayback: (playing: boolean, completedAt?: number) => void;
+    onPlayback: (playing: boolean, completedAt?: number, position?: number) => void;
 }) {
     const container = useRef<HTMLDivElement>(null);
     const playback = useEffectEvent(onPlayback);
@@ -81,7 +81,10 @@ export default function VideoEmbed({ src, title, startSeconds, onPlayback }: {
                 if (cancelled || !api?.Player) return;
                 player = new api.Player(frame, {
                     events: { onStateChange: ({ data, target }) => {
-                        if (!cancelled) playback(data === 1, data === 0 ? target.getCurrentTime() : undefined);
+                        if (!cancelled) {
+                            const position = target.getCurrentTime();
+                            playback(data === 1, data === 0 ? position : undefined, position);
+                        }
                     } },
                 });
             }).catch(() => { /* The iframe can still be used without playback metrics. */ });
