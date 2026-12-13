@@ -16,8 +16,11 @@ from saarthi_backend.schema.quiz_schemas import (
     AdaptiveQuizResponse,
     GeneratedQuizQuestion,
     PeerComparisonResponse,
+    QuizAnswer,
+    QuizAnswerResult,
     ScoreBucket,
 )
+from saarthi_backend.utils.exceptions import NotFoundError, ValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -52,14 +55,40 @@ async def start_attempt(db: AsyncSession, user_id: int, quiz_id: int) -> QuizAtt
 
 async def submit_attempt(
     db: AsyncSession,
+    quiz_id: int,
     attempt_id: int,
     user_id: int,
-    score: float,
-    answers_json: str,
-) -> QuizAttempt | None:
-    return await QuizAttemptDAO.submit(
-        db, attempt_id, user_id, score=score, answers_json=answers_json
-    )
+    answers: list[QuizAnswer],
+) -> tuple[QuizAttempt, list[QuizAnswerResult]]:
+    """Grade the attempt against the stored correct answers and save it.
+
+    The score is the percentage of all quiz questions answered correctly, so
+    unanswered questions count as wrong. An attempt can be submitted only once.
+    """
+    attempt = await QuizAttemptDAO.get_by_id(db, attempt_id)
+    if not attempt or attempt.user_id != user_id or attempt.quiz_id != quiz_id:
+        raise NotFoundError("Attempt not found.", details=None)
+    if attempt.submitted_at is not None:
+        raise ValidationError("This attempt has already been submitted.", details=None)
+
+    questions = await QuizQuestionDAO.list_by_quiz(db, quiz_id)
+    selected = {a.questionId: a.selectedIndex for a in answers}
+    results = [
+        QuizAnswerResult(
+            questionId=str(q.id),
+            selectedIndex=selected.get(str(q.id)),
+            correctIndex=q.correct_index,
+            isCorrect=selected.get(str(q.id)) == q.correct_index,
+            explanation=q.explanation,
+        )
+        for q in questions
+    ]
+    correct = sum(1 for r in results if r.isCorrect)
+    score = round(correct / len(questions) * 100, 2) if questions else 0.0
+
+    answers_json = json.dumps([{"questionId": r.questionId, "selectedIndex": r.selectedIndex} for r in results])
+    submitted = await QuizAttemptDAO.submit(db, attempt_id, user_id, score=score, answers_json=answers_json)
+    return submitted, results
 
 
 async def list_attempts(
@@ -135,33 +164,172 @@ async def delete_question(
 
 # ─── Adaptive Quiz Generation ─────────────────────────────────────────────────
 
-_QUIZ_GEN_SYSTEM = """You are an expert engineering professor creating adaptive quiz questions.
-Analyze the student's past performance and generate targeted questions.
+def _topic_matches(value: str | None, requested_topic: str) -> bool:
+    """Case-insensitive topic matching with partial-name support."""
+    if not value:
+        return False
+    value = value.strip().casefold()
+    requested = requested_topic.strip().casefold()
+    return requested in value or value in requested
 
-Return ONLY valid JSON with this structure:
+
+async def _get_adaptive_performance(
+    db: AsyncSession,
+    user_id: int,
+    requested_topic: str,
+    limit: int = 5,
+) -> dict:
+    """
+    Build a performance profile from the authenticated student's own
+    submitted attempts. Client-supplied pastAttempts are deliberately ignored.
+    """
+    result = await db.execute(
+        select(QuizAttempt, Quiz)
+        .join(Quiz, Quiz.id == QuizAttempt.quiz_id)
+        .where(
+            QuizAttempt.user_id == user_id,
+            QuizAttempt.submitted_at.is_not(None),
+            QuizAttempt.score.is_not(None),
+        )
+        .order_by(QuizAttempt.submitted_at.desc(), QuizAttempt.id.desc())
+        .limit(30)
+    )
+
+    attempts = []
+    topic_stats: dict[str, dict[str, int]] = {}
+
+    for attempt, quiz in result.all():
+        questions_result = await db.execute(
+            select(QuizQuestion).where(QuizQuestion.quiz_id == quiz.id)
+        )
+        questions = questions_result.scalars().all()
+
+        quiz_matches = (
+            _topic_matches(quiz.topic, requested_topic)
+            or _topic_matches(quiz.title, requested_topic)
+        )
+
+        try:
+            answer_rows = json.loads(attempt.answers_json or "[]")
+        except (TypeError, ValueError):
+            answer_rows = []
+
+        if not isinstance(answer_rows, list):
+            continue
+
+        answers = {
+            str(row.get("questionId")): row.get("selectedIndex")
+            for row in answer_rows
+            if isinstance(row, dict) and row.get("questionId") is not None
+        }
+
+        relevant_questions = []
+        for question in questions:
+            question_topic = question.topic or quiz.topic or quiz.title
+
+            if quiz_matches or _topic_matches(question_topic, requested_topic):
+                relevant_questions.append((question, question_topic))
+
+        if not relevant_questions:
+            continue
+
+        answered_count = 0
+        correct_count = 0
+
+        for question, question_topic in relevant_questions:
+            question_id = str(question.id)
+            if question_id not in answers:
+                continue
+
+            answered_count += 1
+            is_correct = answers[question_id] == question.correct_index
+            correct_count += int(is_correct)
+
+            key = question_topic.strip() or "General"
+            stats = topic_stats.setdefault(key, {"correct": 0, "total": 0})
+            stats["total"] += 1
+            stats["correct"] += int(is_correct)
+
+        if answered_count:
+            attempts.append({
+                "title": quiz.title,
+                "score": float(attempt.score),
+                "submitted_at": attempt.submitted_at.isoformat(),
+            })
+
+        if len(attempts) >= limit:
+            break
+
+    scores = [item["score"] for item in attempts]
+    average_score = round(sum(scores) / len(scores), 1) if scores else None
+
+    weak_areas = [
+        name
+        for name, stats in topic_stats.items()
+        if stats["total"] >= 1
+        and stats["correct"] / stats["total"] < 0.70
+    ]
+
+    topic_performance = {
+        name: {
+            "accuracy": round(stats["correct"] / stats["total"] * 100, 1),
+            "correct": stats["correct"],
+            "total": stats["total"],
+        }
+        for name, stats in topic_stats.items()
+    }
+
+    return {
+        "attempts": attempts,
+        "average_score": average_score,
+        "attempts_analyzed": len(attempts),
+        "weak_areas": weak_areas,
+        "topic_performance": topic_performance,
+    }
+
+
+def _select_adaptive_difficulty(average_score: float | None) -> str:
+    """Choose a conservative target difficulty from recent performance."""
+    if average_score is None:
+        return "medium"
+    if average_score < 40:
+        return "easy"
+    if average_score < 60:
+        return "easy-medium"
+    if average_score < 80:
+        return "medium"
+    if average_score < 90:
+        return "medium-hard"
+    return "hard"
+
+
+_QUIZ_GEN_SYSTEM = """You are an expert engineering professor creating adaptive quiz questions.
+
+Return ONLY valid JSON:
 {
   "title": "Quiz title",
-  "difficulty": "easy|medium|hard",
-  "weakAreasDetected": ["topic1", "topic2"],
   "questions": [
     {
-      "questionText": "...",
-      "options": ["A. ...", "B. ...", "C. ...", "D. ..."],
+      "questionText": "Question text",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
       "correctIndex": 0,
-      "explanation": "Brief explanation of why this answer is correct",
+      "explanation": "Why the answer is correct",
       "difficulty": "easy|medium|hard",
-      "topic": "specific sub-topic"
+      "topic": "Specific sub-topic"
     }
   ]
 }
 
 Rules:
-- If student scored < 60% previously, generate 60% easy + 40% medium questions
-- If student scored 60-80%, generate 30% easy + 50% medium + 20% hard
-- If student scored > 80% or no history, generate 20% medium + 80% hard
-- Focus extra questions on topics where student got answers wrong
-- Questions must be specific and technically accurate for engineering students
-- Each option must be plausible (no obviously wrong answers)"""
+- Follow the requested difficulty distribution exactly as closely as possible.
+- Focus additional questions on the supplied weak topics.
+- Do not invent student performance or weak topics.
+- Questions must be technically accurate and unambiguous.
+- Each question must have four plausible options and exactly one correct answer.
+- When course excerpts are provided, build questions and explanations from them and add no outside facts.
+- Do not introduce facts that contradict the supplied course material.
+- Avoid repeating the same question in different wording.
+"""
 
 
 async def generate_adaptive_quiz(
@@ -169,77 +337,153 @@ async def generate_adaptive_quiz(
     user_id: int,
     body: AdaptiveQuizRequest,
 ) -> AdaptiveQuizResponse:
-    """Use GPT-4.1 to generate an adaptive quiz based on past attempt analysis."""
+    """Generate a quiz using the authenticated student's actual quiz history."""
     try:
-        from openai import AsyncOpenAI
-        client = AsyncOpenAI(api_key=os.environ.get("OPENAI_API_KEY", ""))
+        from src.safety.guard import scrub_pii
+        from src.utils.llm import async_openai, chat_model_name
 
-        # Analyze past performance
-        avg_score = 0.0
-        weak_areas: list[str] = []
-        if body.pastAttempts:
-            scores = [a.score for a in body.pastAttempts]
-            avg_score = sum(scores) / len(scores)
+        topic = scrub_pii(body.topic)[0]
 
-        # Determine target difficulty
-        difficulty = body.difficulty or "auto"
-        if difficulty == "auto":
-            if not body.pastAttempts:
-                difficulty = "medium"
-            elif avg_score < 60:
-                difficulty = "easy-medium"
-            elif avg_score < 80:
-                difficulty = "medium"
-            else:
-                difficulty = "hard"
+        profile = await _get_adaptive_performance(
+            db, user_id, topic, limit=5
+        )
 
-        attempts_text = ""
-        if body.pastAttempts:
-            attempts_text = f"\nPast performance on {body.topic}:\n"
-            for a in body.pastAttempts[-3:]:  # last 3 attempts
-                attempts_text += f"- {a.quizTitle}: {a.score:.0f}%\n"
-            attempts_text += f"Average score: {avg_score:.0f}%\n"
+        requested_difficulty = body.difficulty or "auto"
+        difficulty = (
+            _select_adaptive_difficulty(profile["average_score"])
+            if requested_difficulty == "auto"
+            else requested_difficulty
+        )
 
-        user_prompt = f"""Generate {body.numQuestions} adaptive quiz questions on: {body.topic}
-{"Course: " + body.courseTitle if body.courseTitle else ""}
-Target difficulty: {difficulty}{attempts_text}
+        distributions = {
+            "easy": "70% easy, 30% medium",
+            "easy-medium": "50% easy, 50% medium",
+            "medium": "20% easy, 60% medium, 20% hard",
+            "medium-hard": "20% medium, 80% hard",
+            "hard": "100% hard",
+        }
+        distribution = distributions.get(difficulty, distributions["medium"])
 
-Focus on making questions that test deep understanding, not just memorization.
-For engineering students studying signals, systems, ML, or algorithms."""
+        attempts_text = "\n".join(
+            f"- {item['title']}: {item['score']:.1f}%"
+            for item in profile["attempts"]
+        ) or "No previous submitted attempts found for this topic."
 
+        weak_topics_text = (
+            ", ".join(profile["weak_areas"])
+            if profile["weak_areas"]
+            else "No weak topics identified yet."
+        )
+
+        topic_performance_text = json.dumps(
+            profile["topic_performance"], ensure_ascii=False
+        )
+
+        from saarthi_backend.service.chat_service import _kb_excerpts
+        excerpts = _kb_excerpts(topic)[:4000]
+        grounding = (
+            "\n\nCourse excerpts. Use these as the source of truth:\n"
+            + excerpts
+            if excerpts else ""
+        )
+
+        user_prompt = f"""
+Generate exactly {body.numQuestions} adaptive quiz questions.
+
+Subject: {topic}
+Course: {body.courseTitle or "Not specified"}
+
+Target difficulty: {difficulty}
+Required difficulty distribution: {distribution}
+
+Recent verified student attempts:
+{attempts_text}
+
+Average recent score: {profile["average_score"]}
+Number of attempts analyzed: {profile["attempts_analyzed"]}
+
+Weak topics detected from individual answers:
+{weak_topics_text}
+
+Topic-level accuracy:
+{topic_performance_text}
+
+Give additional attention to weak topics while still covering the requested
+subject. Do not make every question about a single weak topic.
+
+Focus on conceptual understanding, application, and problem-solving.
+{grounding}
+"""
+
+        client = async_openai()
         response = await client.chat.completions.create(
-            model="gpt-4.1",
+            model=chat_model_name(),
             messages=[
                 {"role": "system", "content": _QUIZ_GEN_SYSTEM},
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.4,
-            max_tokens=3000,
+            max_tokens=4000,
             response_format={"type": "json_object"},
         )
 
         raw = response.choices[0].message.content or "{}"
         data = json.loads(raw)
 
-        questions = [
-            GeneratedQuizQuestion(
-                questionText=q["questionText"],
-                options=q.get("options", []),
-                correctIndex=int(q.get("correctIndex", 0)),
-                explanation=q.get("explanation", ""),
-                difficulty=q.get("difficulty", difficulty),
-                topic=q.get("topic", body.topic),
+        generated_questions = []
+        for question in data.get("questions", []):
+            if not isinstance(question, dict):
+                continue
+
+            question_text = question.get("questionText")
+            options = question.get("options")
+            correct_index = question.get("correctIndex")
+
+            if not isinstance(question_text, str) or not question_text.strip():
+                continue
+            if not isinstance(options, list) or len(options) != 4:
+                continue
+            if not all(isinstance(option, str) and option.strip() for option in options):
+                continue
+
+            try:
+                correct_index = int(correct_index)
+            except (TypeError, ValueError):
+                continue
+
+            if not 0 <= correct_index < len(options):
+                continue
+
+            question_difficulty = question.get("difficulty", "medium")
+            if question_difficulty not in ("easy", "medium", "hard"):
+                question_difficulty = "medium"
+
+            generated_questions.append(
+                GeneratedQuizQuestion(
+                    questionText=question_text.strip(),
+                    options=options,
+                    correctIndex=correct_index,
+                    explanation=str(question.get("explanation", "")),
+                    difficulty=question_difficulty,
+                    topic=str(question.get("topic") or topic),
+                )
             )
-            for q in data.get("questions", [])
-        ]
+
+        breakdown = {
+            level: sum(1 for q in generated_questions if q.difficulty == level)
+            for level in ("easy", "medium", "hard")
+        }
 
         return AdaptiveQuizResponse(
-            title=data.get("title", f"Adaptive Quiz: {body.topic}"),
-            topic=body.topic,
+            title=data.get("title", f"Adaptive Quiz: {topic}"),
+            topic=topic,
             difficulty=difficulty,
-            questions=questions,
-            weakAreasDetected=data.get("weakAreasDetected", weak_areas),
+            questions=generated_questions,
+            weakAreasDetected=profile["weak_areas"],
             generatedAt=datetime.now(timezone.utc).isoformat(),
+            averageScore=profile["average_score"],
+            attemptsAnalyzed=profile["attempts_analyzed"],
+            difficultyBreakdown=breakdown,
         )
 
     except Exception as e:
@@ -251,9 +495,10 @@ For engineering students studying signals, systems, ML, or algorithms."""
             questions=[],
             weakAreasDetected=[],
             generatedAt=datetime.now(timezone.utc).isoformat(),
+            averageScore=None,
+            attemptsAnalyzed=0,
+            difficultyBreakdown={"easy": 0, "medium": 0, "hard": 0},
         )
-
-
 # ─── Peer Comparison ──────────────────────────────────────────────────────────
 
 async def get_peer_comparison(db: AsyncSession, user_id: int) -> PeerComparisonResponse:

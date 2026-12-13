@@ -3,12 +3,15 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from saarthi_backend.deps import get_current_user, get_db, get_pagination
-from saarthi_backend.model import User
+from saarthi_backend.model import User, Video, VideoComment
 from saarthi_backend.schema.common_schemas import PaginatedResponse, PaginationParams
+from saarthi_backend.schema.course_schemas import StreamCommentCreate
 from saarthi_backend.schema.video_schemas import (
+    VideoCommentResponse,
     VideoCreate,
     VideoNoteCreate,
     VideoNoteResponse,
@@ -17,8 +20,9 @@ from saarthi_backend.schema.video_schemas import (
     VideoResponse,
     VideoTranscriptUpload,
 )
-from saarthi_backend.service import video_service
-from saarthi_backend.utils.exceptions import NotFoundError, ValidationError
+from saarthi_backend.service import course_service, video_service
+from saarthi_backend.service.access_scope import allowed_course_ids
+from saarthi_backend.utils.exceptions import ForbiddenError, NotFoundError, ValidationError
 
 router = APIRouter(prefix="/videos", tags=["videos"])
 
@@ -36,6 +40,7 @@ def _video_to_response(v):
         chaptersJson=v.chapters_json,
         sortOrder=v.sort_order,
         hasTranscript=bool(v.transcript_text),
+        topic=v.topic,
     )
 
 
@@ -57,15 +62,42 @@ def _note_to_response(n):
     )
 
 
+async def _require_editor(db: AsyncSession, user: User, course_id: int | None) -> None:
+    course = await course_service.get_course(db, course_id) if course_id is not None else None
+    if course_id is not None and course is None:
+        raise NotFoundError("Course not found.")
+    if user.role != "admin" and not (user.role == "teacher" and course and course.owner_id == user.id):
+        raise ForbiddenError("Only an authorized instructor can manage this video.")
+
+
+async def _require_video(
+    db: AsyncSession, user: User, video_id: int, *, edit: bool = False,
+) -> Video:
+    video = await video_service.get_video(db, video_id)
+    if video is None:
+        raise NotFoundError("Video not found.")
+    if edit:
+        await _require_editor(db, user, video.course_id)
+    else:
+        course_ids = await allowed_course_ids(db, user)
+        if course_ids is not None and video.course_id not in course_ids:
+            raise NotFoundError("Video not found.")
+    return video
+
+
 @router.get("", response_model=PaginatedResponse[VideoResponse])
 async def list_videos(
+    user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
     pagination: Annotated[PaginationParams, Depends(get_pagination)],
     course_id: int | None = None,
 ):
     """List videos, optionally filtered by course_id (paginated)."""
+    course_ids = await allowed_course_ids(db, user)
+    if course_id is not None and course_ids is not None and course_id not in course_ids:
+        raise ForbiddenError("Join this course to see its videos.")
     videos, total = await video_service.list_videos(
-        db, course_id=course_id, limit=pagination.limit, offset=pagination.offset
+        db, course_id=course_id, limit=pagination.limit, offset=pagination.offset, allowed_courses=course_ids,
     )
     return PaginatedResponse(
         items=[_video_to_response(v) for v in videos],
@@ -82,26 +114,24 @@ async def delete_video(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Delete video (admin/teacher). Must be declared before GET for same path."""
-    if user.role not in ("admin", "teacher"):
-        raise ValidationError("Forbidden.", details=None)
+    existing = await _require_video(db, user, video_id, edit=True)
+    course_id = existing.course_id
     deleted = await video_service.delete_video(db, video_id)
     if not deleted:
         raise NotFoundError("Video not found.", details=None)
     from saarthi_backend.service.indexing_service import delete_video_transcript_index
-    delete_video_transcript_index(video_id)
+    delete_video_transcript_index(video_id, course_id=course_id)
     await db.commit()
 
 
 @router.get("/{video_id}", response_model=VideoResponse)
 async def get_video(
     video_id: int,
+    user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    """Get video by id (includes playback URL)."""
-    video = await video_service.get_video(db, video_id)
-    if not video:
-        raise NotFoundError("Video not found.", details=None)
-    return _video_to_response(video)
+    """Get a video visible to the current user."""
+    return _video_to_response(await _require_video(db, user, video_id))
 
 
 @router.post("", response_model=VideoResponse, status_code=201)
@@ -111,8 +141,7 @@ async def create_video(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Create video (admin/teacher)."""
-    if user.role not in ("admin", "teacher"):
-        raise ValidationError("Forbidden.", details=None)
+    await _require_editor(db, user, body.courseId)
     v = await video_service.create_video(
         db,
         title=body.title,
@@ -125,10 +154,25 @@ async def create_video(
         chapters_json=body.chaptersJson,
         sort_order=body.sortOrder,
     )
+    v.topic = body.topic or None
+    if body.courseId:
+        await course_service.create_stream_item(
+            db,
+            course_id=body.courseId,
+            description=v.title,
+            author=user.full_name or "Instructor",
+            type="video",
+            resource_id=v.id,
+            title=f"{user.full_name or 'Instructor'} posted a new video lecture:",
+        )
+        await course_service.notify_course_students(
+            db, body.courseId, "video", "New video lecture", v.title,
+            link=f"/courses/{body.courseId}/videos/{v.id}",
+        )
     await db.commit()
     # Auto-fetch YouTube transcript in background — no admin action needed
     from saarthi_backend.service.indexing_service import auto_index_youtube_video
-    auto_index_youtube_video(v.id, v.title, v.url or "", v.embed_url)
+    auto_index_youtube_video(v.id, v.title, v.url or "", v.embed_url, course_id=v.course_id)
     return _video_to_response(v)
 
 
@@ -142,15 +186,11 @@ async def upload_transcript(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Upload / replace a video transcript (admin/teacher). Triggers background FAISS indexing."""
-    if user.role not in ("admin", "teacher"):
-        raise ValidationError("Forbidden.", details=None)
-    video = await video_service.get_video(db, video_id)
-    if not video:
-        raise NotFoundError("Video not found.", details=None)
+    video = await _require_video(db, user, video_id, edit=True)
     video.transcript_text = body.transcriptText
     await db.commit()
     from saarthi_backend.service.indexing_service import index_video_transcript_background
-    index_video_transcript_background(video_id, video.title, body.transcriptText)
+    index_video_transcript_background(video_id, video.title, body.transcriptText, course_id=video.course_id)
     return {"status": "indexing", "videoId": video_id}
 
 
@@ -163,8 +203,7 @@ async def get_progress(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Get current user's watch progress for video."""
-    if not await video_service.get_video(db, video_id):
-        raise NotFoundError("Video not found.", details=None)
+    await _require_video(db, user, video_id)
     prog = await video_service.get_progress(db, user.id, video_id)
     if not prog:
         return VideoProgressResponse(positionSeconds=0, completed=False, updatedAt="")
@@ -179,8 +218,7 @@ async def update_progress(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Upsert watch progress."""
-    if not await video_service.get_video(db, video_id):
-        raise NotFoundError("Video not found.", details=None)
+    await _require_video(db, user, video_id)
     prog = await video_service.upsert_progress(
         db,
         user.id,
@@ -201,8 +239,7 @@ async def list_notes(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """List current user's notes for video."""
-    if not await video_service.get_video(db, video_id):
-        raise NotFoundError("Video not found.", details=None)
+    await _require_video(db, user, video_id)
     notes = await video_service.list_video_notes(db, user.id, video_id)
     return [_note_to_response(n) for n in notes]
 
@@ -215,8 +252,7 @@ async def create_note(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Add note at timestamp."""
-    if not await video_service.get_video(db, video_id):
-        raise NotFoundError("Video not found.", details=None)
+    await _require_video(db, user, video_id)
     n = await video_service.create_video_note(
         db, user.id, video_id, time_seconds=body.timeSeconds, text=body.text
     )
@@ -232,7 +268,56 @@ async def delete_note(
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
     """Delete own note."""
-    deleted = await video_service.delete_video_note(db, note_id, user.id)
+    await _require_video(db, user, video_id)
+    deleted = await video_service.delete_video_note(db, note_id, user.id, video_id)
     if deleted:
         await db.commit()
     return None
+
+
+def _comment_response(comment: VideoComment) -> VideoCommentResponse:
+    return VideoCommentResponse(id=str(comment.id), userId=str(comment.user_id), author=comment.author,
+                                body=comment.body, createdAt=comment.created_at.isoformat())
+
+
+@router.get('/{video_id}/comments', response_model=list[VideoCommentResponse])
+async def video_comments(video_id: int, user: Annotated[User, Depends(get_current_user)], db: Annotated[AsyncSession, Depends(get_db)]):
+    video = await _require_video(db, user, video_id)
+    if video.course_id is None:
+        raise NotFoundError('Discussion is only available for course videos.')
+    comments = (await db.scalars(select(VideoComment).where(VideoComment.video_id == video_id)
+                                 .order_by(VideoComment.created_at, VideoComment.id))).all()
+    return [_comment_response(comment) for comment in comments]
+
+
+@router.post('/{video_id}/comments', response_model=VideoCommentResponse, status_code=201)
+async def post_video_comment(video_id: int, body: StreamCommentCreate, user: Annotated[User, Depends(get_current_user)],
+                             db: Annotated[AsyncSession, Depends(get_db)]):
+    video = await _require_video(db, user, video_id)
+    if video.course_id is None:
+        raise NotFoundError('Discussion is only available for course videos.')
+    message = body.body.strip()
+    if not message:
+        raise ValidationError('Write a comment before posting.')
+    comment = VideoComment(video_id=video_id, user_id=user.id, author=user.full_name, body=message)
+    db.add(comment)
+    await db.flush()
+    await db.refresh(comment)
+    response = _comment_response(comment)
+    await db.commit()
+    return response
+
+
+@router.delete('/{video_id}/comments/{comment_id}', status_code=204)
+async def remove_video_comment(video_id: int, comment_id: int, user: Annotated[User, Depends(get_current_user)],
+                               db: Annotated[AsyncSession, Depends(get_db)]):
+    video = await _require_video(db, user, video_id)
+    if video.course_id is None:
+        raise NotFoundError('Discussion is only available for course videos.')
+    comment = await db.get(VideoComment, comment_id)
+    if not comment or comment.video_id != video_id:
+        raise NotFoundError('Comment not found.')
+    if comment.user_id != user.id:
+        await _require_editor(db, user, video.course_id)
+    await db.delete(comment)
+    await db.commit()

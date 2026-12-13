@@ -1,6 +1,6 @@
 """DAO for courses, enrollments, assignments, materials, stream. Includes search (courses, materials, videos)."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,6 +12,7 @@ from saarthi_backend.model import (
     Course,
     Enrollment,
     Material,
+    StreamComment,
     StreamItem,
     User,
     Video,
@@ -39,22 +40,31 @@ async def count_pending_assignments_for_user(db: AsyncSession, user_id: int) -> 
 
 class CourseDAO:
     @staticmethod
-    async def get_by_id(db: AsyncSession, course_id: int) -> Course | None:
-        result = await db.execute(select(Course).where(Course.id == course_id))
+    async def get_by_id(db: AsyncSession, course_id: int, *, lock: bool = False) -> Course | None:
+        query = select(Course).where(Course.id == course_id)
+        if lock:
+            query = query.with_for_update().execution_options(populate_existing=True)
+        result = await db.execute(query)
         return result.scalar_one_or_none()
 
     @staticmethod
+    def archive_filter(archived: bool | None):
+        if archived is None:
+            return ()
+        return (Course.archived_at.is_not(None) if archived else Course.archived_at.is_(None),)
+
+    @staticmethod
     async def list_all(
-        db: AsyncSession, limit: int = 100, offset: int = 0
+        db: AsyncSession, limit: int = 100, offset: int = 0, *, archived: bool | None = None,
     ) -> list[Course]:
         result = await db.execute(
-            select(Course).order_by(Course.id).limit(limit).offset(offset)
+            select(Course).where(*CourseDAO.archive_filter(archived)).order_by(Course.id).limit(limit).offset(offset)
         )
         return list(result.scalars().all())
 
     @staticmethod
-    async def count_all(db: AsyncSession) -> int:
-        r = await db.execute(select(func.count()).select_from(Course))
+    async def count_all(db: AsyncSession, *, archived: bool | None = None) -> int:
+        r = await db.execute(select(func.count()).select_from(Course).where(*CourseDAO.archive_filter(archived)))
         return r.scalar() or 0
 
     @staticmethod
@@ -81,6 +91,51 @@ class CourseDAO:
         await db.flush()
         await db.refresh(c)
         return c
+
+    @staticmethod
+    async def update(
+        db: AsyncSession,
+        course_id: int,
+        title: str | None = None,
+        code: str | None = None,
+        instructor: str | None = None,
+        description: str | None = None,
+        thumbnail_emoji: str | None = None,
+        color: str | None = None,
+    ) -> Course | None:
+        c = await CourseDAO.get_by_id(db, course_id)
+        if not c:
+            return None
+        if title is not None:
+            c.title = title
+        if code is not None:
+            c.code = code
+        if instructor is not None:
+            c.instructor = instructor
+        if description is not None:
+            c.description = description
+        if thumbnail_emoji is not None:
+            c.thumbnail_emoji = thumbnail_emoji
+        if color is not None:
+            c.color = color
+        await db.flush()
+        await db.refresh(c)
+        return c
+
+    @staticmethod
+    async def list_by_owner(
+        db: AsyncSession, owner_id: int, limit: int = 100, offset: int = 0, *, archived: bool | None = None,
+    ) -> list[Course]:
+        result = await db.execute(
+            select(Course).where(Course.owner_id == owner_id, *CourseDAO.archive_filter(archived))
+            .order_by(Course.id).limit(limit).offset(offset)
+        )
+        return list(result.scalars().all())
+
+    @staticmethod
+    async def count_by_owner(db: AsyncSession, owner_id: int, *, archived: bool | None = None) -> int:
+        r = await db.execute(select(func.count()).select_from(Course).where(Course.owner_id == owner_id, *CourseDAO.archive_filter(archived)))
+        return r.scalar() or 0
 
     @staticmethod
     async def delete(db: AsyncSession, course_id: int) -> bool:
@@ -305,8 +360,8 @@ class AssignmentSubmissionDAO:
         if sub:
             sub.status = status
             sub.submitted_at = datetime.now(timezone.utc)
-            if attachment_url is not None:
-                sub.attachment_url = attachment_url
+            # The student's current file list replaces the old one ("Mark as done" sends none).
+            sub.attachment_url = attachment_url
             await db.flush()
             await db.refresh(sub)
             return sub
@@ -315,8 +370,34 @@ class AssignmentSubmissionDAO:
             assignment_id=assignment_id,
             status=status,
             attachment_url=attachment_url,
+            submitted_at=datetime.now(timezone.utc),
         )
         db.add(sub)
+        await db.flush()
+        await db.refresh(sub)
+        return sub
+
+    @staticmethod
+    async def list_by_assignment(db: AsyncSession, assignment_id: int) -> list[AssignmentSubmission]:
+        result = await db.execute(
+            select(AssignmentSubmission).where(AssignmentSubmission.assignment_id == assignment_id)
+        )
+        return list(result.scalars().all())
+
+    @staticmethod
+    async def set_grade(
+        db: AsyncSession, user_id: int, assignment_id: int, grade: float | None
+    ) -> AssignmentSubmission:
+        """Grade (or ungrade) a student's work. Missing work can be graded too, as in Google Classroom."""
+        sub = await AssignmentSubmissionDAO.get(db, user_id, assignment_id)
+        if not sub:
+            sub = AssignmentSubmission(user_id=user_id, assignment_id=assignment_id, status="pending")
+            db.add(sub)
+        sub.grade = grade
+        if grade is not None:
+            sub.status = "graded"
+        else:
+            sub.status = "submitted" if sub.submitted_at else "pending"
         await db.flush()
         await db.refresh(sub)
         return sub
@@ -446,9 +527,11 @@ class StreamItemDAO:
         author: str,
         type: str = "announcement",
         title: str | None = None,
+        resource_id: int | None = None,
     ) -> StreamItem:
         s = StreamItem(
             course_id=course_id,
+            resource_id=resource_id,
             type=type,
             title=title,
             description=description,
@@ -496,66 +579,47 @@ def _course_filter(term: str):
 
 
 async def search(
-    db: AsyncSession,
-    q: str,
-    limit_per_type: int = 20,
-    offset_per_type: int = 0,
+    db: AsyncSession, q: str, limit_per_type: int = 20, offset_per_type: int = 0,
+    *, allowed_courses: set[int] | None = None,
 ) -> tuple[list[Course], list[Material], list[Video], int, int, int]:
-    """Search courses, materials, videos. Returns (courses, materials, videos, total_courses, total_materials, total_videos)."""
     term = f"%{q.strip()}%" if q else "%"
-    tc = await db.execute(select(func.count()).select_from(Course).where(_course_filter(term)))
-    tm = await db.execute(select(func.count()).select_from(Material).where(Material.title.ilike(term)))
-    tv = await db.execute(select(func.count()).select_from(Video).where(Video.title.ilike(term)))
-    total_courses = tc.scalar() or 0
-    total_materials = tm.scalar() or 0
-    total_videos = tv.scalar() or 0
-    courses = await db.execute(
-        select(Course)
-        .where(_course_filter(term))
-        .order_by(Course.id)
-        .limit(limit_per_type)
-        .offset(offset_per_type)
-    )
-    materials = await db.execute(
-        select(Material)
-        .where(Material.title.ilike(term))
-        .order_by(Material.id)
-        .limit(limit_per_type)
-        .offset(offset_per_type)
-    )
-    videos = await db.execute(
-        select(Video)
-        .where(Video.title.ilike(term))
-        .order_by(Video.id)
-        .limit(limit_per_type)
-        .offset(offset_per_type)
-    )
-    return (
-        list(courses.scalars().all()),
-        list(materials.scalars().all()),
-        list(videos.scalars().all()),
-        total_courses,
-        total_materials,
-        total_videos,
-    )
+
+    async def page(statement, ordering):
+        total = await db.scalar(select(func.count()).select_from(statement.subquery())) or 0
+        rows = await db.scalars(statement.order_by(ordering).limit(limit_per_type).offset(offset_per_type))
+        return list(rows), total
+
+    courses = select(Course).where(_course_filter(term))
+    materials = select(Material).where(Material.title.ilike(term))
+    videos = select(Video).where(Video.title.ilike(term))
+    if allowed_courses is not None:
+        courses = courses.where(Course.id.in_(allowed_courses))
+        materials = materials.where(Material.course_id.in_(allowed_courses))
+        videos = videos.where(Video.course_id.in_(allowed_courses))
+
+    course_rows, course_count = await page(courses, Course.id)
+    material_rows, material_count = await page(materials, Material.id)
+    video_rows, video_count = await page(videos, Video.id)
+    return course_rows, material_rows, video_rows, course_count, material_count, video_count
 
 
 # ----- Scoped course listing for students -----
 
 async def list_courses_for_student(
-    db: AsyncSession, user_id: int, limit: int = 100, offset: int = 0
+    db: AsyncSession, user_id: int, limit: int = 100, offset: int = 0, *, archived: bool | None = None,
 ) -> tuple[list[Course], int]:
     """Return only courses the student is enrolled in."""
     enrolled_subq = select(Enrollment.course_id).where(Enrollment.user_id == user_id)
+    filters = (Course.id.in_(enrolled_subq), *CourseDAO.archive_filter(archived))
     result = await db.execute(
         select(Course)
-        .where(Course.id.in_(enrolled_subq))
+        .where(*filters)
         .order_by(Course.id)
         .limit(limit)
         .offset(offset)
     )
     count_result = await db.execute(
-        select(func.count()).select_from(Course).where(Course.id.in_(enrolled_subq))
+        select(func.count()).select_from(Course).where(*filters)
     )
     return list(result.scalars().all()), count_result.scalar_one()
 
@@ -616,6 +680,30 @@ class ClassroomInviteDAO:
             await db.flush()
 
     @staticmethod
+    async def list_pending_for_email(db: AsyncSession, email: str) -> list[ClassroomInvite]:
+        """Personal invites addressed to this email that are not accepted and not expired."""
+        result = await db.execute(
+            select(ClassroomInvite)
+            .where(
+                ClassroomInvite.email == email.lower().strip(),
+                ClassroomInvite.accepted == False,  # noqa: E712
+                ClassroomInvite.expires_at > datetime.now(timezone.utc),
+            )
+            .order_by(ClassroomInvite.created_at.desc())
+        )
+        return list(result.scalars().all())
+
+    @staticmethod
+    async def get_by_id(db: AsyncSession, invite_id: int) -> ClassroomInvite | None:
+        result = await db.execute(select(ClassroomInvite).where(ClassroomInvite.id == invite_id))
+        return result.scalar_one_or_none()
+
+    @staticmethod
+    async def delete(db: AsyncSession, invite: ClassroomInvite) -> None:
+        await db.delete(invite)
+        await db.flush()
+
+    @staticmethod
     async def list_by_course(
         db: AsyncSession, course_id: int, limit: int = 200, offset: int = 0
     ) -> list[ClassroomInvite]:
@@ -627,3 +715,33 @@ class ClassroomInviteDAO:
             .offset(offset)
         )
         return list(result.scalars().all())
+
+
+class StreamCommentDAO:
+    @staticmethod
+    async def list_by_item(db: AsyncSession, item_id: int, limit: int = 200) -> list[StreamComment]:
+        result = await db.execute(
+            select(StreamComment)
+            .where(StreamComment.stream_item_id == item_id)
+            .order_by(StreamComment.created_at)
+            .limit(limit)
+        )
+        return list(result.scalars().all())
+
+    @staticmethod
+    async def get_by_id(db: AsyncSession, comment_id: int) -> StreamComment | None:
+        result = await db.execute(select(StreamComment).where(StreamComment.id == comment_id))
+        return result.scalar_one_or_none()
+
+    @staticmethod
+    async def create(db: AsyncSession, item_id: int, user_id: int, author: str, body: str) -> StreamComment:
+        c = StreamComment(stream_item_id=item_id, user_id=user_id, author=author, body=body)
+        db.add(c)
+        await db.flush()
+        await db.refresh(c)
+        return c
+
+    @staticmethod
+    async def delete(db: AsyncSession, comment: StreamComment) -> None:
+        await db.delete(comment)
+        await db.flush()

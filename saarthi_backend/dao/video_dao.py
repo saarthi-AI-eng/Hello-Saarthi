@@ -3,7 +3,7 @@
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from saarthi_backend.model import Video, VideoProgress, VideoNote
+from saarthi_backend.model import User, Video, VideoProgress, VideoNote
 
 
 class VideoDAO:
@@ -13,30 +13,18 @@ class VideoDAO:
         return result.scalar_one_or_none()
 
     @staticmethod
-    async def list_all(
-        db: AsyncSession,
-        course_id: int | None = None,
-        limit: int = 100,
-        offset: int = 0,
-    ) -> list[Video]:
-        q = (
-            select(Video)
-            .order_by(Video.sort_order, Video.id)
-            .limit(limit)
-            .offset(offset)
-        )
+    async def list_page(
+        db: AsyncSession, *, course_id: int | None, allowed_courses: set[int] | None,
+        limit: int, offset: int,
+    ) -> tuple[list[Video], int]:
+        statement = select(Video)
+        if allowed_courses is not None:
+            statement = statement.where(Video.course_id.in_(allowed_courses))
         if course_id is not None:
-            q = q.where(Video.course_id == course_id)
-        result = await db.execute(q)
-        return list(result.scalars().all())
-
-    @staticmethod
-    async def count_all(db: AsyncSession, course_id: int | None = None) -> int:
-        q = select(func.count()).select_from(Video)
-        if course_id is not None:
-            q = q.where(Video.course_id == course_id)
-        r = await db.execute(q)
-        return r.scalar() or 0
+            statement = statement.where(Video.course_id == course_id)
+        total = await db.scalar(select(func.count()).select_from(statement.subquery())) or 0
+        rows = await db.scalars(statement.order_by(Video.sort_order, Video.id).offset(offset).limit(limit))
+        return list(rows), total
 
     @staticmethod
     async def create(
@@ -86,6 +74,8 @@ class VideoProgressDAO:
                 VideoProgress.user_id == user_id,
                 VideoProgress.video_id == video_id,
             )
+            .order_by(VideoProgress.updated_at.desc(), VideoProgress.id.desc())
+            .limit(1)
         )
         return result.scalar_one_or_none()
 
@@ -98,10 +88,13 @@ class VideoProgressDAO:
         completed: bool = False,
     ) -> VideoProgress:
         from datetime import datetime, timezone
-        from sqlalchemy import update
-
+        # Serialize concurrent completions for this learner, including the first insert.
+        await db.execute(select(User.id).where(User.id == user_id).with_for_update())
         prog = await VideoProgressDAO.get(db, user_id, video_id)
         if prog:
+            completed = prog.completed or completed
+            if prog.position_seconds == position_seconds and prog.completed == completed:
+                return prog
             prog.position_seconds = position_seconds
             prog.completed = completed
             prog.updated_at = datetime.now(timezone.utc)
@@ -148,9 +141,11 @@ class VideoNoteDAO:
         return n
 
     @staticmethod
-    async def delete(db: AsyncSession, note_id: int, user_id: int) -> bool:
+    async def delete(db: AsyncSession, note_id: int, user_id: int, video_id: int) -> bool:
         result = await db.execute(
-            select(VideoNote).where(VideoNote.id == note_id, VideoNote.user_id == user_id)
+            select(VideoNote).where(
+                VideoNote.id == note_id, VideoNote.user_id == user_id, VideoNote.video_id == video_id,
+            )
         )
         n = result.scalar_one_or_none()
         if n:

@@ -30,12 +30,20 @@ class StreamMessageRequest(BaseModel):
     """POST /api/chat/stream — streams response via SSE."""
     message: str = Field(..., min_length=1)
     conversationHistory: list[ChatMessageItem] = Field(default_factory=list)
-    conversationId: Optional[str] = Field(None, description="If provided, exchange is persisted.")
+    conversationId: Optional[str] = Field(None, pattern=r"^[1-9][0-9]{0,9}$", description="If provided, exchange is persisted.")
     contextMaterialTitle: Optional[str] = None
+    contextMaterialId: Optional[int] = Field(None, gt=0)
     courseId: Optional[int] = None
     contextVideoId: Optional[int] = None
     contextVideoTitle: Optional[str] = None
+    moduleId: Optional[int] = Field(None, gt=0)
+    structured: bool = False
     planning: bool = Field(False, description="If true, use ReAct planning mode (slower, shows thinking).")
+    answerMode: Literal["auto", "socratic", "direct"] = Field(
+        "auto",
+        description="auto: hints first for problem-solving questions (full solution after 3 hints); "
+        "socratic: hints for conceptual questions too; direct: always answer fully.",
+    )
 
 
 # ─── Study Plan ───────────────────────────────────────────────────────────────
@@ -88,6 +96,7 @@ class ConversationResponse(BaseModel):
     title: str
     createdAt: str
     updatedAt: str
+    courseId: Optional[int] = None
 
 
 class ChatMessageResponseItem(BaseModel):
@@ -95,18 +104,20 @@ class ChatMessageResponseItem(BaseModel):
     role: Literal["user", "assistant"]
     content: str
     createdAt: str
+    rating: Optional[Literal["up", "down"]] = None
+    courseId: Optional[int] = None
+    topic: Optional[str] = None
+    replyToId: Optional[int] = None
+    answerMetadata: Optional[dict] = None
 
 
-class ConversationDetailResponse(BaseModel):
-    id: str
-    title: str
-    createdAt: str
-    updatedAt: str
+class ConversationDetailResponse(ConversationResponse):
     messages: list[ChatMessageResponseItem] = Field(default_factory=list)
 
 
 class CreateConversationRequest(BaseModel):
     title: str = Field(default="New Chat", max_length=255)
+    courseId: Optional[int] = Field(None, gt=0)
 
 
 class UpdateConversationRequest(BaseModel):
@@ -192,9 +203,9 @@ class Flashcard(BaseModel):
 
 
 class FlashcardDeckRequest(BaseModel):
-    sourceText: str = Field(..., min_length=10, description="Note or transcript text to extract cards from.")
-    topic: str
-    courseTitle: Optional[str] = None
+    sourceText: str = Field(..., min_length=10, max_length=6000, description="Note or transcript text to extract cards from.")
+    topic: str = Field(..., min_length=1, max_length=255)
+    courseTitle: Optional[str] = Field(default=None, max_length=255)
     maxCards: int = Field(default=15, ge=3, le=40)
 
 
@@ -215,3 +226,29 @@ class FlashcardDeckResponse(BaseModel):
     topic: str
     cards: List[Flashcard]
     generatedAt: str
+
+
+class FlashcardListResponse(BaseModel):
+    cards: List[Flashcard]
+    topics: List[str]
+
+
+# ─── Answer feedback (WBS 3.6.3 / spec 7.1, 9.5) ──────────────────────────────
+
+class AnswerFeedbackRequest(BaseModel):
+    """POST /api/chat/feedback — thumbs up/down on one AI answer."""
+    query: str = Field(..., min_length=1)
+    rating: Literal["up", "down"]
+    comment: Optional[str] = Field(None, max_length=1000)
+    courseId: Optional[int] = None
+    contextMaterialTitle: Optional[str] = None
+    contextVideoId: Optional[int] = None
+    cacheEntryId: Optional[int] = None
+    conversationId: Optional[str] = None
+    answer: Optional[str] = Field(None, max_length=8000, description="The rated answer, shown to the instructor on thumbs-down.")
+    messageId: Optional[int] = None  # the rated answer in a saved conversation
+
+
+class AnswerFeedbackResponse(BaseModel):
+    recorded: bool
+    cacheEvicted: int = 0

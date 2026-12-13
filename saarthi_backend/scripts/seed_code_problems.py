@@ -22,25 +22,29 @@ _PROBLEMS = [
         ],
         "expected_output": (
             "Freq (Hz) | Magnitude (dB)\n"
-            "       0  |   0.00\n"
-            "     500  |  -0.97\n"
-            "    1000  |  -3.01\n"
-            "    2000  | -18.06\n"
-            "    4000  | -48.13"
+            "       0  |    0.00\n"
+            "     500  |   -0.02\n"
+            "    1000  |   -3.01\n"
+            "    2000  |  -24.10\n"
+            "    4000  |  -48.16"
         ),
         "hints": [
             "H(f) = 1 / sqrt(1 + (f/fc)^(2n))",
             "Use 20*log10() to convert to dB",
-            "numpy linspace for frequency array",
+            "stdlib only — import math, not numpy (the lab runner may not have numpy)",
         ],
         "starter_code": {
             "python": (
-                "import numpy as np\n\n"
-                "# Butterworth Low-Pass Filter\n"
-                "def butterworth_magnitude(f, cutoff=1000, order=4):\n"
-                "    return 1 / np.sqrt(1 + (f / cutoff) ** (2 * order))\n\n"
-                "# TODO: compute frequency response and print table\n"
+                "import math\n\n"
+                "# Butterworth Low-Pass Filter (no numpy — runs on the eval laptop)\n"
+                "def butterworth_magnitude(f, cutoff=1000.0, order=4):\n"
+                "    return 1.0 / math.sqrt(1.0 + (f / cutoff) ** (2 * order))\n\n"
                 "freqs = [0, 500, 1000, 2000, 4000]\n"
+                "print('Freq (Hz) | Magnitude (dB)')\n"
+                "for f in freqs:\n"
+                "    mag = butterworth_magnitude(f)\n"
+                "    db = 20 * math.log10(mag) if mag > 0 else float('-inf')\n"
+                "    print(f'{f:8d}  | {db:7.2f}')\n"
             )
         },
         "topics": "DSP · Filters",
@@ -100,9 +104,9 @@ _PROBLEMS = [
             "Print final MSE",
         ],
         "expected_output": (
-            "Slope: 0.60\n"
-            "Intercept: 2.20\n"
-            "MSE: 0.56"
+            "Slope: 0.70\n"
+            "Intercept: 1.85\n"
+            "MSE: 0.50"
         ),
         "hints": [
             "MSE = mean((y_pred - y_true)^2)",
@@ -172,6 +176,22 @@ async def seed_code_problems(db: AsyncSession) -> None:
     count_result = await db.execute(select(func.count()).select_from(CodeProblem))
     count = count_result.scalar_one()
     if count > 0:
+        await _add_test_cases(db)
+        # Existing laptops already have the numpy Butterworth starter — rewrite it
+        # so Run no longer dies with ModuleNotFoundError.
+        # Only the seeded practice problems: a teacher's course problem may share a title.
+        rows = (await db.execute(select(CodeProblem).where(CodeProblem.course_id.is_(None)))).scalars().all()
+        changed = False
+        for row in rows:
+            raw = row.starter_code_json or ""
+            if "import numpy" in raw or "import numpy" in (row.hints_json or ""):
+                fresh = next((p for p in _PROBLEMS if p["title"] == row.title), None)
+                if fresh:
+                    row.starter_code_json = json.dumps(fresh["starter_code"])
+                    row.hints_json = json.dumps(fresh["hints"])
+                    changed = True
+        if changed:
+            await db.commit()
         return
 
     for p in _PROBLEMS:
@@ -190,3 +210,23 @@ async def seed_code_problems(db: AsyncSession) -> None:
         db.add(problem)
 
     await db.commit()
+    await _add_test_cases(db)
+
+
+async def _add_test_cases(db: AsyncSession) -> None:
+    """Give seeded problems a test case built from their (corrected) expected output.
+
+    The first seed had wrong expected outputs for the Butterworth and regression
+    problems; those are replaced too. Problems a teacher already gave test cases keep them.
+    """
+    rows = (await db.execute(select(CodeProblem).where(CodeProblem.course_id.is_(None)))).scalars().all()
+    changed = False
+    for row in rows:
+        fresh = next((p for p in _PROBLEMS if p["title"] == row.title), None)
+        if not fresh or row.test_cases_json:
+            continue
+        row.expected_output = fresh["expected_output"]
+        row.test_cases_json = json.dumps([{"input": "", "expectedOutput": fresh["expected_output"], "hidden": False}])
+        changed = True
+    if changed:
+        await db.commit()
